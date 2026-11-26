@@ -1,42 +1,48 @@
-"""Raid planner: reusable templates, signup messages, live management, history.
+"""Raid planner: Discord for signing up, a web panel for everything else.
 
-Flow:
-    /raid template create <name>  modal for infos, then a builder to add roles
-    /raid template edit|delete|list
-    /raid start template:<autocomplete> title:<text> when:<time>
-        posts the signup message: role select + absent button and a
-        leader-only manage panel (change time/title, ping, kick, cancel)
+    /raid start template: title: when:   raid leader: post a signup card
+    /raid panel                          raid leader: get a link to the web panel
+    /raid config role:                   staff: choose the raid-leader role
 
-Lifecycle: when the start time arrives, signups are disabled and the
-participants + leader get pinged with a ⚔️ Start button. The leader can still
-postpone (signups reopen, the ping resets) — or press Start, which freezes
-the message into a recap, archives the raid and removes all interactions.
-Raids left pending for 24h are archived automatically. /raid history lists
-a guild's past raids.
+The signup card (Components V2) has a role select, a Quick signup button
+(coming, role decided later by the leader) and an Absent button. Templates
+may have up to 40 roles: the first 25 are in the menu, the others are shown
+on the card and assigned by the leader on the panel.
+Templates, live raid management (move members between roles, change the
+title or time, start, cancel) and the history live on the web panel
+(megling/web), served by this cog from the bot's process.
 
-The signup view is *persistent*: components carry fixed custom_ids and the
-raid is resolved from the message id, so buttons keep working after restarts.
-Organizing (starting raids, managing templates) is restricted to the guild's
-raid-leader role, set by staff with /raid config; staff always may. Signing
-up and /raid history are open to everyone.
+Lifecycle (Raids.status): open -> pending when the start time arrives
+(signups close, participants get a single ping) -> started when the leader
+starts it from the panel (the card freezes into a recap; the raid stays in
+the database as history). Postponing a pending raid reopens it and retracts
+the ping. Raids left pending for 24 h are started automatically. Cancelling
+deletes the raid. Select options carry role ids, never names.
+
+The card is *persistent*: fixed custom_ids, raid resolved from the message
+id, so it keeps working after restarts. Times are shown as Discord timestamps,
+so every reader sees them in their own timezone. Organizing is restricted to
+the guild's raid-leader role (staff always may); signing up is open to all.
 """
 
-import json
+import contextlib
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 
 import discord
 from discord import (
+    AllowedMentions,
     ApplicationContext,
     AutocompleteContext,
     Bot,
     ButtonStyle,
     Colour,
-    Embed,
-    InputTextStyle,
     Interaction,
     InteractionContextType,
+    MediaGalleryItem,
+    Member,
     Option,
     Role,
     SelectOption,
@@ -45,45 +51,40 @@ from discord import (
 )
 from discord.ext import commands, tasks
 
-from megling.db.raid import ABSENT, RaidDB
-from megling.utils import parse_emoji, valid_url
+from megling.checks import configure_feature_role, has_feature_role, member_has_feature_role
+from megling.db import raid as status
+from megling.db.raid import ABSENT, IN_ROLE, UNASSIGNED, RaidDB
+from megling.db.settings import RAID_LEADER, SettingsDB
+from megling.utils import emojize, parse_emoji, valid_url
+from megling.web.raid_api import RaidAPI
+from megling.web.server import WebPanel
 
 logger = logging.getLogger(__name__)
 
-MAX_ROLES = 20  # keeps us clear of Discord's 25-option/25-field limits
+SIGNUP_ID = "raid:signup"
+ABSENT_ID = "raid:absent"
+# Discord caps a select at 25 options: a template's first 25 roles are in the
+# menu, the others are shown on the card but assigned by the leader on the panel.
+SELECT_LIMIT = 25
+QUICK_ID = "raid:quick"
+
+# The card lists every participant: rendering it must not ping them.
+NO_PINGS = AllowedMentions.none()
+
+STALE_AFTER = 24 * 3600  # pending raids nobody started are auto-started after this
 
 RELATIVE_TIME_PATTERN = re.compile(r"\+(?:(\d+)h)?(?:(\d+)m)?")
+TIME_HELP = "try `21:00`, `05/07 21:00` or `+2h`"
 
 
-class NotRaidLeader(commands.CheckFailure):
-    """Invoker lacks the guild's configured raid-leader role."""
+def parse_raid_time(text: str, now: datetime | None = None) -> datetime | None:
+    """Parse '21:00', '2026-07-05 21:00', '05/07 21:00' or relative '+2h30m'.
 
-    def __init__(self, role_id: int | None):
-        super().__init__()
-        self.role_id = role_id
-
-
-def is_raid_leader():
-    """Allow the guild's raid-leader role (see /raid config) and server staff.
-
-    While no role is configured, only staff (Manage Server) can organize raids.
+    Absolute times are read in the bot host's timezone (the web panel uses
+    the browser's instead).
     """
-
-    async def predicate(ctx: ApplicationContext) -> bool:
-        if ctx.user.guild_permissions.manage_guild:
-            return True
-        role_id = await ctx.command.cog.db.get_leader_role(ctx.guild.id)
-        if role_id and any(role.id == role_id for role in ctx.user.roles):
-            return True
-        raise NotRaidLeader(role_id)
-
-    return commands.check(predicate)
-
-
-def parse_raid_time(text: str) -> datetime | None:
-    """Parse '21:00', '2026-07-05 21:00', '05/07 21:00' or relative '+2h30m'."""
     text = text.strip()
-    now = datetime.now()
+    now = now or datetime.now()
 
     match = RELATIVE_TIME_PATTERN.fullmatch(text)
     if match and (match.group(1) or match.group(2)):
@@ -107,609 +108,232 @@ def parse_raid_time(text: str) -> datetime | None:
     return None
 
 
-# -- Embeds -----------------------------------------------------------------------
-
-
 def raid_is_due(raid) -> bool:
     """Has the raid's start time passed?"""
-    return datetime.fromisoformat(raid["raidTime"]) <= datetime.now()
+    return raid["startsAt"] <= time.time()
 
 
-def build_raid_embed(raid, roles, signups, *, final: bool = False, pending: bool = False) -> Embed:
-    """The signup message embed. `pending` = start time reached, waiting for the
-    leader to press Start; `final` = the frozen end-of-raid recap."""
-    timestamp = int(datetime.fromisoformat(raid["raidTime"]).timestamp())
-    header = f"Led by <@{raid['leaderID']}>"
+def timestamp_of(raid) -> int:
+    return raid["startsAt"]
+
+
+# -- Raid card (Components V2) -------------------------------------------------------
+
+OPEN, PENDING, FINAL = "open", "pending", "final"
+FOOTERS = {
+    OPEN: "Sign up with the menu below",
+    PENDING: "Signups closed — the raid is about to start",
+    FINAL: "Raid finished",
+}
+
+
+def roster_lines(signups, signup_status: str, role_id: int | None = None) -> list[str]:
+    """`rank` @member entries of one role (or of the unassigned/absent group)."""
+    return [
+        f"`{signup['rank']}` <@{signup['userID']}>"
+        for signup in signups
+        if signup["status"] == signup_status and signup["roleID"] == role_id
+    ]
+
+
+def raid_card_texts(raid, roles, signups, state: str) -> list[str]:
+    """The text blocks of a raid card, top to bottom (image goes after the first)."""
+    title = raid["title"]
+    heading = f"## [{title}]({raid['url']})" if valid_url(raid["url"]) else f"## {title}"
+    if state == FINAL:
+        heading = f"-# :crossed_swords: This raid has started\n{heading}"
+    header = f"{heading}\nLed by <@{raid['leaderID']}>"
     if raid["description"]:
         header += f"\n\n{raid['description']}"
 
-    embed = Embed(
-        title=f"__**{raid['title'].upper()}**__",
-        description=header,
-        url=raid["url"] if valid_url(raid["url"]) else None,
-        colour=Colour.dark_grey() if final else Colour.blue(),
-    )
-    if valid_url(raid["image"]):
-        embed.set_image(url=raid["image"])
-
-    embed.add_field(name=f"<t:{timestamp}:D>", value="")
-    embed.add_field(name=f"<t:{timestamp}:t>", value="")
-    embed.add_field(name=f"<t:{timestamp}:R>", value="")
-
-    total, capacity = 0, 0
+    # One line per role, members inline: keeps big templates compact.
+    lines, total, capacity = [], 0, 0
     for role in roles:
-        members = [
-            f"`{signup['signupRank']}` <@{signup['userID']}>"
-            for signup in signups
-            if signup["roleName"] == role["roleName"]
-        ]
+        members = roster_lines(signups, IN_ROLE, role["roleID"])
         total += len(members)
-        capacity += role["maxSlots"]
-        embed.add_field(
-            name=f"{role['roleIcon']} {role['roleName']}  {len(members)}/{role['maxSlots']}",
-            value="\n".join(members) or "—",
-        )
-
-    absents = [f"`{s['signupRank']}` <@{s['userID']}>" for s in signups if s["roleName"] == ABSENT]
-    embed.insert_field_at(
-        3, name=f":busts_in_silhouette: {total}/{capacity} participants", value="", inline=False
+        capacity += role["slots"]
+        line = f"{role['icon']} **{role['name']}** · {len(members)}/{role['slots']}"
+        lines.append(line + ("   " + "  ".join(members) if members else ""))
+    # Quick signups: coming, role to be decided by the leader on the panel.
+    unassigned = roster_lines(signups, UNASSIGNED)
+    if unassigned:
+        total += len(unassigned)
+        lines.append(f":grey_question: **No role** ({len(unassigned)})   " + "  ".join(unassigned))
+    timestamp = timestamp_of(raid)
+    when = (
+        f":calendar: <t:{timestamp}:F> · <t:{timestamp}:R>\n"
+        f":busts_in_silhouette: **{total}/{capacity}** participants"
     )
-    embed.add_field(
-        name=f":no_entry_sign: Absent ({len(absents)})",
-        value="\n".join(absents) or "—",
-        inline=False,
+    absents = roster_lines(signups, ABSENT)
+    absent = f":no_entry_sign: **Absent** ({len(absents)})" + (
+        "   " + "  ".join(absents) if absents else ""
     )
-    if final:
-        footer = "Raid finished"
-    elif pending:
-        footer = "Signups closed — waiting for the leader to start the raid"
-    else:
-        footer = "Sign up with the menu below"
-    embed.set_footer(text=footer)
-    return embed
+    return [header, when, "\n".join(lines), absent, f"-# {FOOTERS[state]}"]
 
 
-def build_template_embed(template, roles) -> Embed:
-    """Preview shown in the template builder."""
-    embed = Embed(
-        title=template["templateName"],
-        description=template["description"] or "*No description*",
-        url=template["url"] if valid_url(template["url"]) else None,
-        colour=Colour.blurple(),
-    )
-    if valid_url(template["image"]):
-        embed.set_image(url=template["image"])
-    for role in roles:
-        embed.add_field(
-            name=f"{role['roleIcon']} {role['roleName']}",
-            value=f"{role['maxSlots']} slot(s)",
-        )
-    if not roles:
-        embed.add_field(name="No roles yet", value="A raid needs at least one role to launch.")
-    return embed
-
-
-async def render_raid(db: RaidDB, raid_id: int) -> tuple[Embed, "RaidSignupView"] | None:
-    """Current embed + view of a raid; signups are disabled once the start time passed."""
-    raid = await db.get_raid(raid_id)
+async def resolve_raid(db: RaidDB, interaction: Interaction):
+    """The live raid of the clicked card, or None (after telling the user)."""
+    raid = await db.get_raid_by_message(interaction.message.id)
     if raid is None:
-        return None
-    roles = await db.get_raid_roles(raid_id)
-    signups = await db.get_signups(raid_id)
-    due = raid_is_due(raid)
-    embed = build_raid_embed(raid, roles, signups, pending=due)
-    view = make_signup_view(db, roles, disabled=due)
-    return embed, view
-
-
-async def refresh_raid_message(bot: Bot, db: RaidDB, raid_id: int) -> None:
-    """Re-render the signup message after any change to the raid or its signups."""
-    raid = await db.get_raid(raid_id)
-    rendered = await render_raid(db, raid_id)
-    if raid is None or rendered is None:
-        return
-    try:
-        channel = bot.get_channel(raid["channelID"]) or await bot.fetch_channel(raid["channelID"])
-        message = await channel.fetch_message(raid["messageID"])
-        await message.edit(embed=rendered[0], view=rendered[1])
-    except discord.HTTPException:
-        logger.exception("Could not refresh the message of raid %s", raid_id)
-
-
-async def finalize_raid(bot: Bot, db: RaidDB, raid_id: int, *, edit_ping: bool = True) -> None:
-    """Freeze the signup message into the recap, drop the ping's button, archive."""
-    raid = await db.get_raid(raid_id)
-    if raid is None:
-        return
-    roles = await db.get_raid_roles(raid_id)
-    signups = await db.get_signups(raid_id)
-    recap = build_raid_embed(raid, roles, signups, final=True)
-
-    channel = bot.get_channel(raid["channelID"])
-    try:
-        channel = channel or await bot.fetch_channel(raid["channelID"])
-        message = await channel.fetch_message(raid["messageID"])
-        await message.edit(
-            content=":crossed_swords:  **This raid has started**", embed=recap, view=None
+        await interaction.response.send_message(
+            ":interrobang:  **This raid is no longer active**", ephemeral=True
         )
-    except discord.HTTPException:
-        logger.warning("Could not post the recap of raid %s", raid_id)
-
-    if edit_ping and raid["pingMessageID"] and channel:
-        try:
-            ping = await channel.fetch_message(raid["pingMessageID"])
-            await ping.edit(view=None)
-        except discord.HTTPException:
-            pass  # ping message was deleted, nothing to disable
-
-    await db.archive_raid(raid_id)
+    return raid
 
 
-# -- Signup view (persistent) --------------------------------------------------------
+async def signups_open(raid, interaction: Interaction) -> bool:
+    """Server-side guard: the card may still show enabled components."""
+    if raid["status"] != status.OPEN or raid_is_due(raid):
+        await interaction.response.send_message(
+            ":no_entry:  **Signups are closed — the raid is about to start**", ephemeral=True
+        )
+        return False
+    return True
 
 
-class RaidSignupView(ui.View):
-    """Attached to every raid message; also registered once at startup so the
-    components keep responding after a bot restart (fixed custom_ids, raid
-    resolved from the message id)."""
+class SignupRow(ui.ActionRow):
+    """Role select + Absent button of a raid card. The instance registered at
+    startup serves every card: the raid is resolved from the clicked message."""
 
     def __init__(self, db: RaidDB):
-        super().__init__(timeout=None)
+        super().__init__()
         self.db = db
 
-    async def _get_raid(self, interaction: Interaction):
-        raid = await self.db.get_raid_by_message(interaction.message.id)
-        if raid is None:
-            await interaction.response.send_message(
-                ":interrobang:  **This raid is no longer active**", ephemeral=True
-            )
-        return raid
-
     @ui.select(
-        custom_id="raid:signup",
+        custom_id=SIGNUP_ID,
         placeholder="Choose your role",
         min_values=1,
         max_values=1,
         options=[SelectOption(label="placeholder")],  # real options live in the message
     )
     async def signup(self, select: ui.Select, interaction: Interaction):
-        raid = await self._get_raid(interaction)
-        if raid is None:
+        value = select.values[0]  # read before any await: this item is shared
+        raid = await resolve_raid(self.db, interaction)
+        if raid is None or not await signups_open(raid, interaction):
             return
-        if raid_is_due(raid):
-            await interaction.response.send_message(
-                ":no_entry:  **Signups are closed — the raid is about to start**", ephemeral=True
-            )
-            return
-        role_name = select.values[0]
-        roles = {r["roleName"]: r for r in await self.db.get_raid_roles(raid["raidID"])}
-        role = roles.get(role_name)
+        # only the roles offered in the menu (a forged value can't reach the others)
+        offered = (await self.db.get_raid_roles(raid["raidID"]))[:SELECT_LIMIT]
+        role = next((r for r in offered if str(r["roleID"]) == value), None)
         if role is None:
             await interaction.response.send_message(
                 ":interrobang:  **This role does not exist anymore**", ephemeral=True
             )
             return
-
-        taken = await self.db.count_role_signups(raid["raidID"], role_name)
-        signups = await self.db.get_signups(raid["raidID"])
-        current = next((s["roleName"] for s in signups if s["userID"] == interaction.user.id), None)
-        if current != role_name and taken >= role["maxSlots"]:
+        if not await self.db.signup(raid["raidID"], interaction.user.id, IN_ROLE, role["roleID"]):
             await interaction.response.send_message(
-                f":no_entry:  **`{role_name}` is full ({taken}/{role['maxSlots']})**",
+                f":no_entry:  **`{role['name']}` is full ({role['slots']}/{role['slots']})**",
                 ephemeral=True,
             )
             return
-
-        await self.db.upsert_signup(raid["raidID"], interaction.user.id, role_name)
-        rendered = await render_raid(self.db, raid["raidID"])
-        # Updating the raid message *is* the interaction response: no extra message.
-        await interaction.response.edit_message(embed=rendered[0], view=rendered[1])
-
-    @ui.button(label="Absent", emoji="🚫", style=ButtonStyle.grey, custom_id="raid:absent")
-    async def absent(self, button: ui.Button, interaction: Interaction):
-        raid = await self._get_raid(interaction)
-        if raid is None:
-            return
-        if raid_is_due(raid):
-            await interaction.response.send_message(
-                ":no_entry:  **Signups are closed — the raid is about to start**", ephemeral=True
-            )
-            return
-        await self.db.upsert_signup(raid["raidID"], interaction.user.id, ABSENT)
-        rendered = await render_raid(self.db, raid["raidID"])
-        await interaction.response.edit_message(embed=rendered[0], view=rendered[1])
-
-    @ui.button(label="Manage", emoji="⚙️", style=ButtonStyle.blurple, custom_id="raid:manage")
-    async def manage(self, button: ui.Button, interaction: Interaction):
-        raid = await self._get_raid(interaction)
-        if raid is None:
-            return
-        is_leader = interaction.user.id == raid["leaderID"]
-        if not (is_leader or interaction.user.guild_permissions.manage_guild):
-            await interaction.response.send_message(
-                ":interrobang:  **Only the raid leader can manage this raid**", ephemeral=True
-            )
-            return
-        await interaction.response.send_message(
-            f":gear:  **Managing raid `{raid['title']}`**",
-            view=RaidManageView(self.db, raid["raidID"]),
-            ephemeral=True,
-        )
+        # Updating the raid card *is* the interaction response: no extra message.
+        await edit_card_response(interaction, await render_raid(self.db, raid["raidID"]))
 
 
-def signup_options(roles) -> list[SelectOption]:
-    """Select options for a raid message, built from the raid's role snapshot."""
-    return [
-        SelectOption(
-            label=role["roleName"],
-            value=role["roleName"],
-            emoji=parse_emoji(role["roleIcon"]),
-            description=f"{role['maxSlots']} slot(s)",
-        )
-        for role in roles
-    ]
-
-
-def make_signup_view(db: RaidDB, roles, *, disabled: bool = False) -> RaidSignupView:
-    """A signup view whose select carries this raid's actual role options.
-    `disabled` greys out signing up (start time reached); Manage stays active."""
-    view = RaidSignupView(db)
-    select = view.get_item("raid:signup")
-    select.options = signup_options(roles)
-    select.disabled = disabled
-    view.get_item("raid:absent").disabled = disabled
-    return view
-
-
-class StartRaidView(ui.View):
-    """The ⚔️ button on the start-ping message; persistent like the signup view."""
+class ButtonsRow(ui.ActionRow):
+    """Quick signup (no role) and Absent: pseudo-roles without a slot limit."""
 
     def __init__(self, db: RaidDB):
-        super().__init__(timeout=None)
+        super().__init__()
         self.db = db
 
-    @ui.button(label="Start the raid", emoji="⚔️", style=ButtonStyle.green, custom_id="raid:begin")
-    async def begin(self, button: ui.Button, interaction: Interaction):
-        raid = await self.db.get_raid_by_ping_message(interaction.message.id)
-        if raid is None:
-            # postponed or cancelled: drop the stale button
-            await interaction.response.edit_message(view=None)
+    async def _sign(self, interaction: Interaction, signup_status: str) -> None:
+        raid = await resolve_raid(self.db, interaction)
+        if raid is None or not await signups_open(raid, interaction):
             return
-        is_leader = interaction.user.id == raid["leaderID"]
-        if not (is_leader or interaction.user.guild_permissions.manage_guild):
-            await interaction.response.send_message(
-                ":interrobang:  **Only the raid leader can start the raid**", ephemeral=True
+        await self.db.signup(raid["raidID"], interaction.user.id, signup_status)
+        await edit_card_response(interaction, await render_raid(self.db, raid["raidID"]))
+
+    @ui.button(
+        label="Quick signup",
+        emoji=emojize(":white_check_mark:"),
+        style=ButtonStyle.green,
+        custom_id=QUICK_ID,
+    )
+    async def quick(self, button: ui.Button, interaction: Interaction):
+        await self._sign(interaction, UNASSIGNED)
+
+    @ui.button(
+        label="Absent",
+        emoji=emojize(":no_entry_sign:"),
+        style=ButtonStyle.grey,
+        custom_id=ABSENT_ID,
+    )
+    async def absent(self, button: ui.Button, interaction: Interaction):
+        await self._sign(interaction, ABSENT)
+
+
+def build_raid_view(db: RaidDB, raid, roles, signups, state: str) -> ui.DesignerView:
+    """The full raid card. Pending cards grey out signing up; final cards
+    have no components left."""
+    texts = raid_card_texts(raid, roles, signups, state)
+    container = ui.Container(colour=Colour.dark_grey() if state == FINAL else Colour.blue())
+    container.add_text(texts[0])
+    if valid_url(raid["image"]):
+        container.add_gallery(MediaGalleryItem(raid["image"]))
+    container.add_text(texts[1])
+    container.add_separator()
+    for text in texts[2:]:
+        container.add_text(text)
+
+    if state != FINAL:
+        signup_row = SignupRow(db)
+        select = signup_row.get_item(SIGNUP_ID)
+        select.options = [
+            SelectOption(
+                label=role["name"],
+                value=str(role["roleID"]),
+                emoji=parse_emoji(role["icon"]),
+                description=f"{role['slots']} slot(s)",
             )
-            return
-        await interaction.response.edit_message(
-            content=f":crossed_swords:  **Raid `{raid['title']}` has started — good luck!**",
-            view=None,
-        )
-        await finalize_raid(interaction.client, self.db, raid["raidID"], edit_ping=False)
+            for role in roles[:SELECT_LIMIT]
+        ]
+        buttons_row = ButtonsRow(db)
+        if state == PENDING:
+            select.disabled = True
+            buttons_row.disable_all_items()
+        container.add_item(signup_row)
+        container.add_item(buttons_row)
+    # store=False: clicks are served by the rows registered at startup
+    return ui.DesignerView(container, timeout=None, store=False)
 
 
-# -- Leader management panel (ephemeral) ------------------------------------------------
+def notice_view(text: str) -> ui.DesignerView:
+    """A one-line grey card (cancelled raid...)."""
+    container = ui.Container(ui.TextDisplay(text), colour=Colour.dark_grey())
+    return ui.DesignerView(container, store=False)
 
 
-class EditRaidModal(ui.Modal):
-    """Change the title and/or start time of a live raid."""
-
-    def __init__(self, db: RaidDB, raid):
-        super().__init__(title=f"Edit raid: {raid['title'][:35]}")
-        self.db = db
-        self.raid = raid
-        self.title_input = ui.InputText(
-            label="Title", value=raid["title"], max_length=100, required=True
-        )
-        self.time_input = ui.InputText(
-            label="Start time (21:00, 05/07 21:00, +2h30m)",
-            value=raid["raidTime"][:16],
-            max_length=30,
-            required=True,
-        )
-        self.add_item(self.title_input)
-        self.add_item(self.time_input)
-
-    async def callback(self, interaction: Interaction):
-        raid_time = parse_raid_time(self.time_input.value)
-        if raid_time is None:
-            await interaction.response.send_message(
-                ":x:  **Could not parse that time** — try `21:00`, `05/07 21:00` or `+2h`",
-                ephemeral=True,
-            )
-            return
-        if raid_time < datetime.now():
-            await interaction.response.send_message(
-                ":x:  **That time is in the past**", ephemeral=True
-            )
-            return
-        await self.db.update_raid(
-            self.raid["raidID"], title=self.title_input.value.strip(), raid_time=raid_time
-        )
-
-        # Postponed after the start ping went out: retract it so signups reopen
-        # and a fresh ping fires at the new time.
-        if self.raid["pingMessageID"]:
-            try:
-                channel = interaction.client.get_channel(self.raid["channelID"])
-                ping = await channel.fetch_message(self.raid["pingMessageID"])
-                await ping.delete()
-            except (discord.HTTPException, AttributeError):
-                pass
-            await self.db.set_ping_message(self.raid["raidID"], None)
-
-        await interaction.response.send_message(
-            ":white_check_mark:  **Raid updated**", ephemeral=True
-        )
-        await refresh_raid_message(interaction.client, self.db, self.raid["raidID"])
+async def render_raid(db: RaidDB, raid_id: int) -> ui.DesignerView:
+    """Current card of a raid, from its status (and start time: a raid past
+    its start shows closed even before the lifecycle task marks it pending)."""
+    raid = await db.get_raid(raid_id)
+    if raid is None:
+        return notice_view(":interrobang:  **This raid is no longer active**")
+    roles = await db.get_raid_roles(raid_id)
+    signups = await db.get_signups(raid_id)
+    if raid["status"] == status.STARTED:
+        state = FINAL
+    elif raid["status"] == status.PENDING or raid_is_due(raid):
+        state = PENDING
+    else:
+        state = OPEN
+    return build_raid_view(db, raid, roles, signups, state)
 
 
-class KickSelect(ui.Select):
-    def __init__(self, db: RaidDB, raid_id: int, signups, guild: discord.Guild):
-        self.db = db
-        self.raid_id = raid_id
-        options = []
-        for signup in signups[:25]:
-            member = guild.get_member(signup["userID"])
-            label = member.display_name if member else f"Participant #{signup['signupRank']}"
-            options.append(SelectOption(label=label, value=str(signup["userID"])))
-        super().__init__(placeholder="Kick a participant…", options=options)
-
-    async def callback(self, interaction: Interaction):
-        user_id = int(self.values[0])
-        await self.db.remove_signup(self.raid_id, user_id)
-        await interaction.response.send_message(
-            f":boot:  **Removed <@{user_id}> from the raid**", ephemeral=True
-        )
-        await refresh_raid_message(interaction.client, self.db, self.raid_id)
+def legacy_cleanup(message: discord.Message | None) -> dict:
+    """Extra edit kwargs for raid messages posted before the V2 migration:
+    a V2 message may not keep content or embeds."""
+    if message is None or message.flags.is_components_v2:
+        return {}
+    return {"content": None, "embeds": []}
 
 
-class RaidManageView(ui.View):
-    def __init__(self, db: RaidDB, raid_id: int):
-        super().__init__(timeout=600)
-        self.db = db
-        self.raid_id = raid_id
-
-    @ui.button(label="Edit title / time", emoji="📝", style=ButtonStyle.blurple)
-    async def edit(self, button: ui.Button, interaction: Interaction):
-        raid = await self.db.get_raid(self.raid_id)
-        if raid is None:
-            await interaction.response.send_message(
-                ":interrobang:  **Raid is gone**", ephemeral=True
-            )
-            return
-        await interaction.response.send_modal(EditRaidModal(self.db, raid))
-
-    @ui.button(label="Ping participants", emoji="📣", style=ButtonStyle.grey)
-    async def ping(self, button: ui.Button, interaction: Interaction):
-        raid = await self.db.get_raid(self.raid_id)
-        signups = await self.db.get_signups(self.raid_id)
-        mentions = [f"<@{s['userID']}>" for s in signups if s["roleName"] != ABSENT]
-        if raid is None or not mentions:
-            await interaction.response.send_message(
-                ":interrobang:  **Nobody to ping**", ephemeral=True
-            )
-            return
-        timestamp = int(datetime.fromisoformat(raid["raidTime"]).timestamp())
-        await interaction.channel.send(
-            f"📣 {' '.join(mentions)} — raid **{raid['title']}** starts <t:{timestamp}:R>!"
-        )
-        await interaction.response.send_message(":white_check_mark:  **Pinged**", ephemeral=True)
-
-    @ui.button(label="Kick", emoji="👢", style=ButtonStyle.grey)
-    async def kick(self, button: ui.Button, interaction: Interaction):
-        signups = await self.db.get_signups(self.raid_id)
-        if not signups:
-            await interaction.response.send_message(
-                ":interrobang:  **Nobody signed up yet**", ephemeral=True
-            )
-            return
-        view = ui.View(timeout=300)
-        view.add_item(KickSelect(self.db, self.raid_id, signups, interaction.guild))
-        await interaction.response.send_message(
-            ":boot:  **Pick someone to remove**", view=view, ephemeral=True
-        )
-
-    @ui.button(label="Cancel raid", emoji="🗑️", style=ButtonStyle.danger)
-    async def cancel(self, button: ui.Button, interaction: Interaction):
-        raid = await self.db.get_raid(self.raid_id)
-        if raid is None:
-            await interaction.response.send_message(
-                ":interrobang:  **Raid is gone**", ephemeral=True
-            )
-            return
-        channel = interaction.client.get_channel(raid["channelID"])
-        try:
-            message = await channel.fetch_message(raid["messageID"])
-            await message.edit(
-                content=f":x:  **Raid `{raid['title']}` was cancelled**", embed=None, view=None
-            )
-        except (discord.HTTPException, AttributeError):
-            logger.exception("Could not edit the message of cancelled raid %s", self.raid_id)
-        if raid["pingMessageID"] and channel:
-            try:
-                ping = await channel.fetch_message(raid["pingMessageID"])
-                await ping.delete()
-            except discord.HTTPException:
-                pass
-        await self.db.delete_raid(self.raid_id)
-        await interaction.response.send_message(":x:  **Raid cancelled**", ephemeral=True)
+async def edit_card(message: discord.Message, view: ui.DesignerView) -> None:
+    await message.edit(view=view, allowed_mentions=NO_PINGS, **legacy_cleanup(message))
 
 
-# -- Template builder ----------------------------------------------------------------
-
-
-class TemplateInfoModal(ui.Modal):
-    """Description / link / image of a template; used at creation and for edits."""
-
-    def __init__(self, db: RaidDB, template_name: str, owner_id: int, existing=None):
-        super().__init__(title=f"Template: {template_name[:35]}")
-        self.db = db
-        self.template_name = template_name
-        self.owner_id = owner_id
-        self.description_input = ui.InputText(
-            label="Description (markdown works)",
-            style=InputTextStyle.long,
-            value=existing["description"] if existing else None,
-            required=False,
-            max_length=1000,
-        )
-        self.url_input = ui.InputText(
-            label="Title link (optional)",
-            value=existing["url"] if existing else None,
-            required=False,
-            max_length=500,
-        )
-        self.image_input = ui.InputText(
-            label="Image link (optional)",
-            value=existing["image"] if existing else None,
-            required=False,
-            max_length=500,
-        )
-        self.add_item(self.description_input)
-        self.add_item(self.url_input)
-        self.add_item(self.image_input)
-
-    async def callback(self, interaction: Interaction):
-        url = (self.url_input.value or "").strip()
-        image = (self.image_input.value or "").strip()
-        for label, link in (("title link", url), ("image link", image)):
-            if link and not valid_url(link):
-                await interaction.response.send_message(
-                    f":x:  **The {label} is not a valid URL** — it must start with"
-                    " `http://` or `https://`",
-                    ephemeral=True,
-                )
-                return
-
-        await self.db.create_template(
-            self.template_name,
-            self.owner_id,
-            description=self.description_input.value.strip(),
-            url=url,
-            image=image,
-        )
-        template = await self.db.get_template(self.template_name, self.owner_id)
-        roles = await self.db.get_template_roles(self.template_name, self.owner_id)
-        builder = TemplateBuilderView(self.db, self.template_name, self.owner_id)
-        embed = build_template_embed(template, roles)
-        # Reached either from /raid template create (fresh response) or from the
-        # builder's "Edit infos" button (edit the builder message in place).
-        if interaction.message:
-            await interaction.response.edit_message(embed=embed, view=builder)
-        else:
-            await interaction.response.send_message(embed=embed, view=builder, ephemeral=True)
-
-
-class AddRoleModal(ui.Modal):
-    def __init__(self, db: RaidDB, template_name: str, owner_id: int):
-        super().__init__(title="Add a role")
-        self.db = db
-        self.template_name = template_name
-        self.owner_id = owner_id
-        self.name_input = ui.InputText(label="Role name (Tank, Healer…)", max_length=20)
-        self.emoji_input = ui.InputText(label="Emoji (🛡️, :shield: or <:custom:123>)", max_length=50)
-        self.slots_input = ui.InputText(label="Slots", max_length=3, placeholder="5")
-        self.add_item(self.name_input)
-        self.add_item(self.emoji_input)
-        self.add_item(self.slots_input)
-
-    async def callback(self, interaction: Interaction):
-        role_name = self.name_input.value.strip()
-        try:
-            slots = int(self.slots_input.value.strip())
-        except ValueError:
-            slots = 0
-        if slots < 1:
-            await interaction.response.send_message(
-                ":x:  **Slots must be a positive number**", ephemeral=True
-            )
-            return
-        parsed = parse_emoji(self.emoji_input.value)
-        if parsed is None:
-            await interaction.response.send_message(
-                ":x:  **That does not look like a valid emoji** — paste an emoji,"
-                " a `:shortcode:` or a custom `<:name:id>`",
-                ephemeral=True,
-            )
-            return
-        icon = str(parsed)  # normalized: :red_square: is stored as 🟥
-
-        roles = await self.db.get_template_roles(self.template_name, self.owner_id)
-        if len(roles) >= MAX_ROLES and role_name not in [r["roleName"] for r in roles]:
-            await interaction.response.send_message(
-                f":x:  **A template can have at most {MAX_ROLES} roles**", ephemeral=True
-            )
-            return
-
-        await self.db.add_template_role(self.template_name, self.owner_id, role_name, icon, slots)
-        template = await self.db.get_template(self.template_name, self.owner_id)
-        roles = await self.db.get_template_roles(self.template_name, self.owner_id)
-        await interaction.response.edit_message(
-            embed=build_template_embed(template, roles),
-            view=TemplateBuilderView(self.db, self.template_name, self.owner_id),
-        )
-
-
-class RemoveRoleSelect(ui.Select):
-    def __init__(self, db: RaidDB, template_name: str, owner_id: int, roles):
-        self.db = db
-        self.template_name = template_name
-        self.owner_id = owner_id
-        super().__init__(
-            placeholder="Remove a role…",
-            options=[
-                SelectOption(
-                    label=r["roleName"], value=r["roleName"], emoji=parse_emoji(r["roleIcon"])
-                )
-                for r in roles
-            ],
-        )
-
-    async def callback(self, interaction: Interaction):
-        await self.db.remove_template_role(self.template_name, self.owner_id, self.values[0])
-        template = await self.db.get_template(self.template_name, self.owner_id)
-        roles = await self.db.get_template_roles(self.template_name, self.owner_id)
-        await interaction.response.edit_message(
-            embed=build_template_embed(template, roles),
-            view=TemplateBuilderView(self.db, self.template_name, self.owner_id),
-        )
-
-
-class TemplateBuilderView(ui.View):
-    """Ephemeral editor: live preview embed + add/remove roles + edit infos."""
-
-    def __init__(self, db: RaidDB, template_name: str, owner_id: int, roles=None):
-        super().__init__(timeout=600)
-        self.db = db
-        self.template_name = template_name
-        self.owner_id = owner_id
-        if roles:
-            self.add_item(RemoveRoleSelect(db, template_name, owner_id, roles))
-
-    @classmethod
-    async def create(cls, db: RaidDB, template_name: str, owner_id: int):
-        roles = await db.get_template_roles(template_name, owner_id)
-        return cls(db, template_name, owner_id, roles)
-
-    @ui.button(label="Add role", emoji="➕", style=ButtonStyle.green)
-    async def add_role(self, button: ui.Button, interaction: Interaction):
-        await interaction.response.send_modal(
-            AddRoleModal(self.db, self.template_name, self.owner_id)
-        )
-
-    @ui.button(label="Edit infos", emoji="📝", style=ButtonStyle.blurple)
-    async def edit_infos(self, button: ui.Button, interaction: Interaction):
-        existing = await self.db.get_template(self.template_name, self.owner_id)
-        await interaction.response.send_modal(
-            TemplateInfoModal(self.db, self.template_name, self.owner_id, existing)
-        )
-
-    @ui.button(label="Done", emoji="✅", style=ButtonStyle.grey)
-    async def done(self, button: ui.Button, interaction: Interaction):
-        await interaction.response.edit_message(
-            content=f":white_check_mark:  **Template `{self.template_name}` saved**", view=None
-        )
+async def edit_card_response(interaction: Interaction, view: ui.DesignerView) -> None:
+    await interaction.response.edit_message(view=view, **legacy_cleanup(interaction.message))
 
 
 # -- The cog --------------------------------------------------------------------------
@@ -718,176 +342,181 @@ class TemplateBuilderView(ui.View):
 async def template_autocomplete(ctx: AutocompleteContext) -> list[str]:
     """Suggest the invoking user's template names."""
     db: RaidDB = ctx.command.cog.db
-    names = await db.get_template_names(ctx.interaction.user.id)
+    templates = await db.list_templates(ctx.interaction.user.id)
     query = (ctx.value or "").lower()
-    return [name for name in names if query in name.lower()][:25]
+    return [t["name"] for t in templates if query in t["name"].lower()][:25]
 
 
 class Raid(commands.Cog):
     def __init__(self, bot: Bot):
         self.bot = bot
         self.db = RaidDB()
-        # revive the signup and start-ping views after restarts
-        bot.add_view(RaidSignupView(self.db))
-        bot.add_view(StartRaidView(self.db))
+        self.settings = SettingsDB()
+        # revive the signup cards after restarts
+        bot.add_view(ui.DesignerView(SignupRow(self.db), ButtonsRow(self.db), timeout=None))
+        self.web = WebPanel(bot, authorize=self.may_organize)
+        self.web.add_routes(RaidAPI(self).routes())
         self.lifecycle_tick.start()
 
     def cog_unload(self):
         self.lifecycle_tick.cancel()
+        self.web.stop()
 
-    # -- Lifecycle: open -> pending (ping + Start button) -> started/archived ------
+    async def may_organize(self, member: Member) -> bool:
+        return await member_has_feature_role(self.settings, member, RAID_LEADER)
+
+    # -- Discord side effects (also used by the web panel) ----------------------------
+
+    async def _fetch_message(self, channel_id: int, message_id: int | None):
+        """A message of a raid, or None if it (or its channel) is gone."""
+        if message_id is None:
+            return None
+        try:
+            channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+            return await channel.fetch_message(message_id)
+        except discord.HTTPException:
+            return None
+
+    async def _delete_ping(self, raid) -> None:
+        ping = await self._fetch_message(raid["channelID"], raid["pingMessageID"])
+        if ping is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await ping.delete()
+
+    async def refresh(self, raid_id: int) -> None:
+        """Re-render the signup card after any change to the raid or its signups."""
+        raid = await self.db.get_raid(raid_id)
+        if raid is None:
+            return
+        message = await self._fetch_message(raid["channelID"], raid["messageID"])
+        if message is None:
+            logger.warning("The card of raid %s is gone", raid_id)
+            return
+        try:
+            await edit_card(message, await render_raid(self.db, raid_id))
+        except discord.HTTPException:
+            logger.exception("Could not refresh the card of raid %s", raid_id)
+
+    async def reschedule(
+        self, raid_id: int, *, title: str | None = None, starts_at: int | None = None
+    ) -> None:
+        """Edit a raid. Postponing after the start ping retracts it: signups
+        reopen and a fresh ping fires at the new time."""
+        await self.db.update_raid(raid_id, title=title, starts_at=starts_at)
+        raid = await self.db.get_raid(raid_id)
+        if raid is not None and raid["status"] == status.PENDING and not raid_is_due(raid):
+            await self._delete_ping(raid)
+            await self.db.reopen(raid_id)
+        await self.refresh(raid_id)
+
+    async def start_raid(self, raid_id: int) -> None:
+        """Freeze the card into the recap; the raid joins the history."""
+        await self.db.mark_started(raid_id)
+        await self.refresh(raid_id)
+
+    async def cancel_raid(self, raid_id: int) -> None:
+        raid = await self.db.get_raid(raid_id)
+        if raid is None:
+            return
+        # The card goes away; a plain line says what happened.
+        message = await self._fetch_message(raid["channelID"], raid["messageID"])
+        if message is not None:
+            try:
+                await message.delete()
+                await message.channel.send(
+                    f":x:  **Raid `{raid['title']}` was cancelled**", allowed_mentions=NO_PINGS
+                )
+            except discord.HTTPException:
+                logger.warning("Could not clean up the card of cancelled raid %s", raid_id)
+        await self._delete_ping(raid)
+        await self.db.delete_raid(raid_id)
+
+    # -- Lifecycle: open -> pending (signups closed, one ping) -> started --------------
 
     @tasks.loop(minutes=5)
     async def lifecycle_tick(self):
-        for raid in await self.db.due_raids():
-            try:  # one broken raid must not stop the loop (task loops die on errors)
-                if raid["pingMessageID"] is None:
-                    await self._announce_start(raid)
-                elif datetime.fromisoformat(raid["raidTime"]) < datetime.now() - timedelta(
-                    hours=24
-                ):
-                    logger.info("Raid %s was never started — auto-archiving", raid["raidID"])
-                    await finalize_raid(self.bot, self.db, raid["raidID"])
+        try:
+            due = await self.db.due_raids()
+            stale = await self.db.stale_raids(int(time.time()) - STALE_AFTER)
+        except Exception:  # task loops stop for good on an unhandled exception
+            logger.exception("Could not list due raids")
+            return
+        for raid in due:
+            try:  # one broken raid must not stop the others
+                await self._announce_start(raid)
             except Exception:
-                logger.exception("Lifecycle handling failed for raid %s", raid["raidID"])
+                logger.exception("Could not close the signups of raid %s", raid["raidID"])
+        for raid in stale:
+            try:
+                logger.info("Raid %s was never started — auto-starting", raid["raidID"])
+                await self.start_raid(raid["raidID"])
+            except Exception:
+                logger.exception("Could not auto-start raid %s", raid["raidID"])
 
     async def _announce_start(self, raid) -> None:
-        """Start time reached: close signups and ping everyone with a Start button."""
+        """Start time reached: close signups and ping the participants once."""
         raid_id = raid["raidID"]
-        await refresh_raid_message(self.bot, self.db, raid_id)  # renders disabled
         signups = await self.db.get_signups(raid_id)
-        mentions = [f"<@{s['userID']}>" for s in signups if s["roleName"] != ABSENT]
-        leader = f"<@{raid['leaderID']}>"
-        if leader in mentions:
-            mentions.remove(leader)
+        mentions = {f"<@{s['userID']}>" for s in signups if s["status"] != ABSENT}
+        mentions.add(f"<@{raid['leaderID']}>")
         try:
             channel = self.bot.get_channel(raid["channelID"]) or await self.bot.fetch_channel(
                 raid["channelID"]
             )
             ping = await channel.send(
-                f"📣 {' '.join(mentions) or 'Raid time!'} — **{raid['title']}** is due to start!"
-                f" {leader}, press the button when everyone is ready.",
-                view=StartRaidView(self.db),
+                f":mega: {' '.join(sorted(mentions))} **`{raid['title']}` starts now!**"
             )
         except discord.HTTPException:
+            # signups close anyway: a raid must not stay open past its start
             logger.exception("Could not announce the start of raid %s", raid_id)
-            return
-        await self.db.set_ping_message(raid_id, ping.id)
+            ping = None
+        await self.db.mark_pending(raid_id, ping.id if ping else None)
+        await self.refresh(raid_id)  # renders closed
         logger.info("Raid %s is pending start", raid_id)
 
     @lifecycle_tick.before_loop
     async def prepare(self):
         await self.db.init()
+        try:  # a panel failure (busy port...) must not stop the raid lifecycle
+            await self.web.start()
+        except Exception:
+            logger.exception("Could not start the web panel")
         await self.bot.wait_until_ready()
+
+    @lifecycle_tick.error
+    async def lifecycle_error(self, error: BaseException):
+        logger.error("Raid lifecycle task stopped", exc_info=error)
 
     # -- Commands ------------------------------------------------------------------
 
-    # Visible to everyone; organizing is authorized at runtime by is_raid_leader().
+    # Visible to everyone; organizing is authorized at runtime by has_feature_role().
     raid = SlashCommandGroup(
         "raid",
         description="Raid planner",
         contexts={InteractionContextType.guild},
     )
-    template = raid.create_subgroup("template", description="Manage your raid templates")
 
     @raid.command(name="config", description="Choose which role can organize raids (staff only)")
     @commands.has_guild_permissions(manage_guild=True)
     async def config(
         self,
         ctx: ApplicationContext,
-        role: Option(
-            Role, "Role allowed to create raids and templates", required=False, default=None
-        ),
+        role: Option(Role, "Role allowed to organize raids", required=False, default=None),
         clear: Option(bool, "Reset: only staff can organize raids", required=False, default=False),
     ):
-        if clear:
-            await self.db.set_leader_role(ctx.guild.id, None)
-            await ctx.respond(
-                ":gear:  **Cleared — only staff can organize raids now**", ephemeral=True
-            )
-            return
-        if role is not None:
-            await self.db.set_leader_role(ctx.guild.id, role.id)
-            await ctx.respond(
-                f":gear:  **Members with {role.mention} can now organize raids**", ephemeral=True
-            )
-            return
-        current = await self.db.get_leader_role(ctx.guild.id)
+        await configure_feature_role(ctx, self.settings, RAID_LEADER, role, clear)
+
+    @raid.command(name="panel", description="Open the raid panel: templates, live raids, history")
+    @has_feature_role(RAID_LEADER)
+    async def panel(self, ctx: ApplicationContext):
         await ctx.respond(
-            f":gear:  **Current raid leader role: <@&{current}>**"
-            if current
-            else ":gear:  **No raid leader role set — only staff can organize raids**",
+            ":link:  **Your raid panel** — personal link, valid 15 minutes, don't share it",
+            view=ui.View(ui.Button(label="Open the panel", url=self.web.login_url(ctx.user))),
             ephemeral=True,
         )
-
-    @template.command(name="create", description="Create a raid template")
-    @is_raid_leader()
-    async def template_create(
-        self,
-        ctx: ApplicationContext,
-        name: Option(str, "Template name", max_length=50),
-    ):
-        if await self.db.get_template(name, ctx.user.id):
-            await ctx.respond(
-                f":warning:  **You already have a template named `{name}`** — "
-                "use `/raid template edit`",
-                ephemeral=True,
-            )
-            return
-        await ctx.send_modal(TemplateInfoModal(self.db, name, ctx.user.id))
-
-    @template.command(name="edit", description="Edit a template (infos and roles)")
-    @is_raid_leader()
-    async def template_edit(
-        self,
-        ctx: ApplicationContext,
-        name: Option(str, "Template to edit", autocomplete=template_autocomplete),
-    ):
-        template = await self.db.get_template(name, ctx.user.id)
-        if template is None:
-            await ctx.respond(f":x:  **No template named `{name}`**", ephemeral=True)
-            return
-        roles = await self.db.get_template_roles(name, ctx.user.id)
-        await ctx.respond(
-            embed=build_template_embed(template, roles),
-            view=await TemplateBuilderView.create(self.db, name, ctx.user.id),
-            ephemeral=True,
-        )
-
-    @template.command(name="delete", description="Delete one of your templates")
-    @is_raid_leader()
-    async def template_delete(
-        self,
-        ctx: ApplicationContext,
-        name: Option(str, "Template to delete", autocomplete=template_autocomplete),
-    ):
-        if await self.db.remove_template(name, ctx.user.id):
-            await ctx.respond(f":wastebasket:  **Template `{name}` deleted**", ephemeral=True)
-        else:
-            await ctx.respond(f":x:  **No template named `{name}`**", ephemeral=True)
-
-    @template.command(name="list", description="List your templates")
-    @is_raid_leader()
-    async def template_list(self, ctx: ApplicationContext):
-        names = await self.db.get_template_names(ctx.user.id)
-        if not names:
-            await ctx.respond(
-                ":shrug:  **No templates yet** — start with `/raid template create`",
-                ephemeral=True,
-            )
-            return
-        lines = []
-        for name in names:
-            roles = await self.db.get_template_roles(name, ctx.user.id)
-            icons = " ".join(r["roleIcon"] for r in roles) or "*no roles*"
-            lines.append(f"**{name}** — {icons}")
-        embed = Embed(
-            title="Your raid templates", description="\n".join(lines), colour=Colour.blurple()
-        )
-        await ctx.respond(embed=embed, ephemeral=True)
 
     @raid.command(name="start", description="Launch a raid from one of your templates")
-    @is_raid_leader()
+    @has_feature_role(RAID_LEADER)
     async def start(
         self,
         ctx: ApplicationContext,
@@ -895,86 +524,47 @@ class Raid(commands.Cog):
         title: Option(str, "Raid title", max_length=100),
         when: Option(str, "Start time: 21:00, 05/07 21:00, 2026-07-05 21:00 or +2h30m"),
     ):
-        template_row = await self.db.get_template(template, ctx.user.id)
-        if template_row is None:
-            await ctx.respond(f":x:  **No template named `{template}`**", ephemeral=True)
-            return
-        roles = await self.db.get_template_roles(template, ctx.user.id)
+        template_row = await self.db.find_template(ctx.user.id, template)
+        roles = await self.db.get_template_roles(template_row["templateID"]) if template_row else []
         if not roles:
             await ctx.respond(
-                f":x:  **`{template}` has no roles** — add some with `/raid template edit`",
+                f":x:  **No usable template named `{template}`** — create one with `/raid panel`",
                 ephemeral=True,
             )
             return
         raid_time = parse_raid_time(when)
         if raid_time is None:
-            await ctx.respond(
-                ":x:  **Could not parse that time** — try `21:00`, `05/07 21:00` or `+2h`",
-                ephemeral=True,
-            )
+            await ctx.respond(f":x:  **Could not parse that time** — {TIME_HELP}", ephemeral=True)
             return
         if raid_time < datetime.now():
             await ctx.respond(":x:  **That time is in the past**", ephemeral=True)
             return
 
-        # The raid message is the only output: acknowledge the command silently,
-        # post the raid as a plain channel message, then drop the "thinking…" stub.
-        await ctx.defer()
-        message = await ctx.channel.send(":construction:  *Setting up the raid…*")
+        await ctx.defer(ephemeral=True)
         raid_id = await self.db.create_raid(
             guild_id=ctx.guild.id,
+            channel_id=ctx.channel.id,
             leader_id=ctx.user.id,
             title=title,
-            raid_time=raid_time,
-            template=template_row,
-            roles=roles,
-            message_id=message.id,
-            channel_id=message.channel.id,
+            starts_at=int(raid_time.timestamp()),
+            template_id=template_row["templateID"],
         )
-        raid = await self.db.get_raid(raid_id)
-        raid_roles = await self.db.get_raid_roles(raid_id)
-        await message.edit(
-            content="",
-            embed=build_raid_embed(raid, raid_roles, []),
-            view=make_signup_view(self.db, raid_roles),
-        )
-        await ctx.delete()
-
-    @raid.command(name="history", description="Recent raids of this server")
-    async def history(
-        self,
-        ctx: ApplicationContext,
-        count: Option(int, "How many raids to show", min_value=1, max_value=20, default=10),
-    ):
-        logs = await self.db.get_history(ctx.guild.id, count)
-        if not logs:
-            await ctx.respond(":shrug:  **No raid has finished here yet**", ephemeral=True)
-            return
-        lines = []
-        for log in logs:
-            timestamp = int(datetime.fromisoformat(log["raidTime"]).timestamp())
-            roster = json.loads(log["roster"] or "{}")
-            participants = sum(len(v) for k, v in roster.items() if k != ABSENT)
-            lines.append(
-                f"**{log['title']}** — <t:{timestamp}:D> — "
-                f"led by <@{log['leaderID']}> — {participants} participant(s)"
+        try:
+            message = await ctx.channel.send(
+                view=await render_raid(self.db, raid_id), allowed_mentions=NO_PINGS
             )
-        embed = Embed(
-            title=f"Last {len(logs)} raid(s)", description="\n".join(lines), colour=Colour.blue()
+        except discord.HTTPException:
+            await self.db.delete_raid(raid_id)
+            raise
+        await self.db.set_message(raid_id, message.id)
+        # The card is public; the leader alone gets the link to manage it.
+        await ctx.followup.send(
+            ":crossed_swords:  **Raid posted** — manage it from the panel",
+            view=ui.View(
+                ui.Button(label="Manage", url=self.web.login_url(ctx.user, f"raid/{raid_id}"))
+            ),
+            ephemeral=True,
         )
-        await ctx.respond(embed=embed, ephemeral=True)
-
-    async def cog_command_error(self, ctx: ApplicationContext, error: Exception):
-        # Specific message for the leader-role gate; everything else falls
-        # through to the global handler in main.py.
-        if isinstance(error, NotRaidLeader):
-            message = (
-                f":no_entry:  **You need the <@&{error.role_id}> role to organize raids**"
-                if error.role_id
-                else ":no_entry:  **Only staff can organize raids here** — an admin can"
-                " allow a role with `/raid config`"
-            )
-            await ctx.respond(message, ephemeral=True)
 
 
 def setup(bot: Bot):

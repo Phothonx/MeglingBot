@@ -1,155 +1,151 @@
 """Persistence for the balance feature (db/balance.db).
 
 Each member has one balance per guild; balances may go negative (debt). Every
-change is recorded in Transactions for accountability. The banker role
-(who may add/remove currency) is configured per guild, like the raid leader.
+change is recorded in Transactions for accountability. Who may add or remove
+currency is a per-guild setting (see megling.db.settings, feature BANKER).
 
 Tables:
     Balances(guildID, userID, amount)
     Transactions(txID, guildID, userID, delta, actorID, reason, txTime)
-    GuildSettings(guildID, bankerRoleID)
+
+Every read-then-write runs in a single BEGIN IMMEDIATE transaction, so
+concurrent commands can't double-spend or lose an update.
 """
 
 import logging
-from pathlib import Path
+from collections.abc import Callable
 
 import aiosqlite
 
+from megling.db.base import Database
+
 logger = logging.getLogger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS Balances (
-    guildID INTEGER NOT NULL,
-    userID INTEGER NOT NULL,
-    amount INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (guildID, userID)
-);
-CREATE TABLE IF NOT EXISTS Transactions (
-    txID INTEGER PRIMARY KEY AUTOINCREMENT,
-    guildID INTEGER NOT NULL,
-    userID INTEGER NOT NULL,
-    delta INTEGER NOT NULL,
-    actorID INTEGER NOT NULL,
-    reason TEXT,
-    txTime TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS GuildSettings (
-    guildID INTEGER PRIMARY KEY,
-    bankerRoleID INTEGER
-);
-"""
 
+class BalanceDB(Database):
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS Balances (
+        guildID INTEGER NOT NULL,
+        userID INTEGER NOT NULL,
+        amount INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guildID, userID)
+    );
+    CREATE TABLE IF NOT EXISTS Transactions (
+        txID INTEGER PRIMARY KEY AUTOINCREMENT,
+        guildID INTEGER NOT NULL,
+        userID INTEGER NOT NULL,
+        delta INTEGER NOT NULL,
+        actorID INTEGER NOT NULL,
+        reason TEXT,
+        txTime TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    """
 
-class BalanceDB:
     def __init__(self, db_path: str = "db/balance.db"):
-        self.db_path = db_path
+        super().__init__(db_path)
 
-    def _connect(self):
-        return aiosqlite.connect(self.db_path)
+    # -- Internal helpers (run inside an open transaction) ------------------------
 
-    async def init(self) -> None:
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        async with self._connect() as db:
-            await db.executescript(_SCHEMA)
-            await db.commit()
-        logger.debug("balance.db schema ready")
+    @staticmethod
+    async def _read(db: aiosqlite.Connection, guild_id: int, user_id: int) -> int:
+        cursor = await db.execute(
+            "SELECT amount FROM Balances WHERE guildID = ? AND userID = ?", (guild_id, user_id)
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else 0
 
-    # -- Per-guild settings ----------------------------------------------------
-
-    async def set_banker_role(self, guild_id: int, role_id: int | None) -> None:
-        """Set (or clear, with None) the role allowed to add/remove currency."""
-        async with self._connect() as db:
-            await db.execute(
-                "INSERT OR REPLACE INTO GuildSettings (guildID, bankerRoleID) VALUES (?, ?)",
-                (guild_id, role_id),
-            )
-            await db.commit()
-        logger.info("Banker role of guild %s set to %s", guild_id, role_id)
-
-    async def get_banker_role(self, guild_id: int) -> int | None:
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT bankerRoleID FROM GuildSettings WHERE guildID = ?", (guild_id,)
-            )
-            row = await cursor.fetchone()
-            return row[0] if row else None
+    @staticmethod
+    async def _write(
+        db: aiosqlite.Connection,
+        guild_id: int,
+        user_id: int,
+        amount: int,
+        delta: int,
+        actor_id: int,
+        reason: str | None,
+    ) -> None:
+        await db.execute(
+            "INSERT OR REPLACE INTO Balances (guildID, userID, amount) VALUES (?, ?, ?)",
+            (guild_id, user_id, amount),
+        )
+        await db.execute(
+            "INSERT INTO Transactions (guildID, userID, delta, actorID, reason)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (guild_id, user_id, delta, actor_id, reason),
+        )
 
     # -- Balances -----------------------------------------------------------------
 
     async def get_balance(self, guild_id: int, user_id: int) -> int:
         async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT amount FROM Balances WHERE guildID = ? AND userID = ?",
-                (guild_id, user_id),
+            return await self._read(db, guild_id, user_id)
+
+    async def update(
+        self,
+        guild_id: int,
+        user_id: int,
+        compute: Callable[[int], int],
+        actor_id: int,
+        reason: str | None = None,
+    ) -> tuple[int, int]:
+        """Atomically replace a balance by ``compute(current)`` and log the change.
+
+        Balances may go negative (debt). Returns ``(before, after)``; nothing
+        is written when the value doesn't change.
+        """
+        async with self._transaction() as db:
+            before = await self._read(db, guild_id, user_id)
+            after = compute(before)
+            if after != before:
+                await self._write(db, guild_id, user_id, after, after - before, actor_id, reason)
+        if after != before:
+            logger.info(
+                "Balance of user %s in guild %s: %d -> %d (by %s)",
+                user_id,
+                guild_id,
+                before,
+                after,
+                actor_id,
             )
-            row = await cursor.fetchone()
-            return row[0] if row else 0
+        return before, after
 
     async def adjust(
         self, guild_id: int, user_id: int, delta: int, actor_id: int, reason: str | None = None
     ) -> int:
-        """Add `delta` (may be negative) to a member's balance and log it.
-
-        Balances may go negative (debt). Returns the new balance.
-        """
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT amount FROM Balances WHERE guildID = ? AND userID = ?",
-                (guild_id, user_id),
-            )
-            row = await cursor.fetchone()
-            new_amount = (row[0] if row else 0) + delta
-            await db.execute(
-                "INSERT OR REPLACE INTO Balances (guildID, userID, amount) VALUES (?, ?, ?)",
-                (guild_id, user_id, new_amount),
-            )
-            await db.execute(
-                "INSERT INTO Transactions (guildID, userID, delta, actorID, reason)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (guild_id, user_id, delta, actor_id, reason),
-            )
-            await db.commit()
-        logger.info(
-            "Balance of user %s in guild %s changed by %+d (by %s): now %d",
-            user_id,
-            guild_id,
-            delta,
-            actor_id,
-            new_amount,
+        """Add `delta` (may be negative) to a balance. Returns the new balance."""
+        _, after = await self.update(
+            guild_id, user_id, lambda current: current + delta, actor_id, reason
         )
-        return new_amount
+        return after
 
     async def transfer(self, guild_id: int, sender_id: int, recipient_id: int, amount: int) -> bool:
         """Move `amount` between two members atomically.
 
-        Returns False when the sender's funds are insufficient.
+        Returns False (and changes nothing) when the sender's funds are insufficient.
         """
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT amount FROM Balances WHERE guildID = ? AND userID = ?",
-                (guild_id, sender_id),
-            )
-            row = await cursor.fetchone()
-            if (row[0] if row else 0) < amount:
+        async with self._transaction() as db:
+            sender_balance = await self._read(db, guild_id, sender_id)
+            if sender_balance < amount:
                 return False
-            await db.execute(
-                "UPDATE Balances SET amount = amount - ? WHERE guildID = ? AND userID = ?",
-                (amount, guild_id, sender_id),
+            recipient_balance = await self._read(db, guild_id, recipient_id)
+            await self._write(
+                db,
+                guild_id,
+                sender_id,
+                sender_balance - amount,
+                -amount,
+                sender_id,
+                f"transfer to {recipient_id}",
             )
-            await db.execute(
-                "INSERT INTO Balances (guildID, userID, amount) VALUES (?, ?, ?)"
-                " ON CONFLICT (guildID, userID) DO UPDATE SET amount = amount + ?",
-                (guild_id, recipient_id, amount, amount),
+            await self._write(
+                db,
+                guild_id,
+                recipient_id,
+                recipient_balance + amount,
+                amount,
+                sender_id,
+                f"transfer from {sender_id}",
             )
-            await db.executemany(
-                "INSERT INTO Transactions (guildID, userID, delta, actorID, reason)"
-                " VALUES (?, ?, ?, ?, ?)",
-                [
-                    (guild_id, sender_id, -amount, sender_id, f"transfer to {recipient_id}"),
-                    (guild_id, recipient_id, amount, sender_id, f"transfer from {sender_id}"),
-                ],
-            )
-            await db.commit()
         logger.info(
             "Transfer of %d from %s to %s in guild %s", amount, sender_id, recipient_id, guild_id
         )
@@ -158,7 +154,6 @@ class BalanceDB:
     async def top(self, guild_id: int, limit: int = 10) -> list[aiosqlite.Row]:
         """Highest balances of a guild."""
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 "SELECT userID, amount FROM Balances WHERE guildID = ? AND amount > 0"
                 " ORDER BY amount DESC LIMIT ?",
@@ -169,7 +164,6 @@ class BalanceDB:
     async def bottom(self, guild_id: int, limit: int = 10) -> list[aiosqlite.Row]:
         """Deepest debts of a guild (negative balances, most indebted first)."""
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 "SELECT userID, amount FROM Balances WHERE guildID = ? AND amount < 0"
                 " ORDER BY amount ASC LIMIT ?",
@@ -182,7 +176,6 @@ class BalanceDB:
     ) -> list[aiosqlite.Row]:
         """Latest transactions of a guild, optionally for a single member."""
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             if user_id is None:
                 cursor = await db.execute(
                     "SELECT * FROM Transactions WHERE guildID = ? ORDER BY txID DESC LIMIT ?",

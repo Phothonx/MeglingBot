@@ -1,17 +1,17 @@
 """Balances: a per-member currency, scoped to each server.
 
-    /balance show [member]      everyone: check a balance
-    /balance top [count]        everyone: the guild leaderboard
-    /balance give member amount everyone: give some of your own balance away
-    /balance edit amount:       banker role: +500, -500, +30%, -30%
+    /bal show [member]      everyone: check a balance
+    /bal top [count]        everyone: the guild leaderboard
+    /bal give member amount everyone: give some of your own balance away
+    /bal edit amount:       banker role: +500, -500, +30%, -30%
                                 (omit `member` to pick several members at once)
-    /balance set member amount  banker role: exact value, may be negative
-    /balance log [member]       banker role: recent transactions
-    /balance config role:       staff: choose the banker role
+    /bal set member amount  banker role: exact value, may be negative
+    /bal log [member]       banker role: recent transactions
+    /bal config role:       staff: choose the banker role
 
-Only the configured banker role (see /balance config) can add or remove
-currency; staff (Manage Server) always can. Balances may go negative (debt),
-except through /balance give, which requires sufficient funds. Every change
+Only the configured banker role (see /bal config, megling.checks) can
+add or remove currency; staff (Manage Server) always can. Balances may go negative (debt),
+except through /bal give, which requires sufficient funds. Every change
 is logged.
 """
 
@@ -36,11 +36,14 @@ from discord import (
 )
 from discord.ext import commands
 
+from megling.checks import configure_feature_role, has_feature_role
 from megling.db.balance import BalanceDB
+from megling.db.settings import BANKER, SettingsDB
+from megling.utils import emojize
 
 logger = logging.getLogger(__name__)
 
-COIN = "🪙"
+COIN = ":coin:"
 
 
 def diff_block(before: int, delta: int, after: int) -> str:
@@ -57,15 +60,15 @@ def change_embed(results: list, reason: str | None, expression: str | None = Non
     if len(results) == 1:
         member, before, after = results[0]
         description = f"{member.mention}\n{diff_block(before, after - before, after)}"
-        title = f"{COIN} Balance updated"
+        title = emojize(f"{COIN} Balance updated")
     else:
         description = "\n".join(
             f"`{before} → {after}`  {member.mention}" for member, before, after in results
         )
         title = (
-            f"{COIN} Balances updated (`{expression}`)"
+            emojize(f"{COIN} Balances updated (`{expression}`)")
             if expression
-            else f"{COIN} Balances updated"
+            else emojize(f"{COIN} Balances updated")
         )
     embed = Embed(title=title, description=description, colour=Colour.gold())
     if reason:
@@ -81,7 +84,7 @@ def apply_amount(current: int, expression: str) -> int | None:
 
     +500 / 500 -> add 500        -500 -> remove 500
     +30% / 30% -> add 30% of it  -30% -> remove 30% of it
-    (exact values are /balance set — a bare number here means adding)
+    (exact values are /bal set — a bare number here means adding)
     """
     match = AMOUNT_PATTERN.fullmatch(expression.strip())
     if match is None:
@@ -93,30 +96,8 @@ def apply_amount(current: int, expression: str) -> int | None:
     return current - value if sign == "-" else current + value
 
 
-class NotBanker(commands.CheckFailure):
-    """Invoker lacks the guild's configured banker role."""
-
-    def __init__(self, role_id: int | None):
-        super().__init__()
-        self.role_id = role_id
-
-
-def is_banker():
-    """Allow the guild's banker role (see /balance config) and server staff."""
-
-    async def predicate(ctx: ApplicationContext) -> bool:
-        if ctx.user.guild_permissions.manage_guild:
-            return True
-        role_id = await ctx.command.cog.db.get_banker_role(ctx.guild.id)
-        if role_id and any(role.id == role_id for role in ctx.user.roles):
-            return True
-        raise NotBanker(role_id)
-
-    return commands.check(predicate)
-
-
 class BulkEditView(ui.View):
-    """Ephemeral member picker for /balance edit without a `member` option."""
+    """Ephemeral member picker for /bal edit without a `member` option."""
 
     def __init__(self, cog, expression: str, reason: str | None):
         super().__init__(timeout=300)
@@ -157,10 +138,11 @@ class Balance(commands.Cog):
     def __init__(self, bot: Bot):
         self.bot = bot
         self.db = BalanceDB()
+        self.settings = SettingsDB()
         bot.loop.create_task(self.db.init())
 
     balance = SlashCommandGroup(
-        "balance",
+        "bal",
         description="Member balances",
         contexts={InteractionContextType.guild},
     )
@@ -176,7 +158,7 @@ class Balance(commands.Cog):
         member = member or ctx.user
         amount = await self.db.get_balance(ctx.guild.id, member.id)
         embed = Embed(
-            title=f"{COIN} Balance",
+            title=emojize(f"{COIN} Balance"),
             # diff block for consistency with edits; negative balances show red
             description=f"{member.mention}\n```diff\n{amount}\n```",
             colour=Colour.gold(),
@@ -201,11 +183,15 @@ class Balance(commands.Cog):
                 for position, row in enumerate(rows, start=1)
             )
 
-        embed = Embed(title=f"{COIN} Top balances", colour=Colour.gold())
+        embed = Embed(title=emojize(f"{COIN} Top balances"), colour=Colour.gold())
         if richest:
-            embed.add_field(name="💰 Richest", value=board(richest), inline=False)
+            embed.add_field(name=emojize(":moneybag: Richest"), value=board(richest), inline=False)
         if in_debt:
-            embed.add_field(name="📉 Most in debt", value=board(in_debt), inline=False)
+            embed.add_field(
+                name=emojize(":chart_with_downwards_trend: Most in debt"),
+                value=board(in_debt),
+                inline=False,
+            )
         await ctx.respond(embed=embed, ephemeral=True)
 
     @balance.command(name="give", description="Give part of your balance to someone")
@@ -247,15 +233,20 @@ class Balance(commands.Cog):
         """
         results = []
         for member in members:
-            before = await self.db.get_balance(guild_id, member.id)
-            after = apply_amount(before, expression)
-            if after != before:
-                await self.db.adjust(guild_id, member.id, after - before, actor_id, reason)
+            # read + compute + write in one transaction: concurrent edits can't
+            # interleave between reading the balance and writing the new one
+            before, after = await self.db.update(
+                guild_id,
+                member.id,
+                lambda current: apply_amount(current, expression),
+                actor_id,
+                reason,
+            )
             results.append((member, before, after))
         return change_embed(results, reason, expression)
 
     @balance.command(name="edit", description="Adjust balances: +500, -500, +30%, -30%")
-    @is_banker()
+    @has_feature_role(BANKER)
     async def edit(
         self,
         ctx: ApplicationContext,
@@ -285,7 +276,7 @@ class Balance(commands.Cog):
         )
 
     @balance.command(name="set", description="Set a member's balance to an exact value")
-    @is_banker()
+    @has_feature_role(BANKER)
     async def set_balance(
         self,
         ctx: ApplicationContext,
@@ -296,19 +287,18 @@ class Balance(commands.Cog):
         if member.bot:
             await ctx.respond(":interrobang:  **Bots have no use for money**", ephemeral=True)
             return
-        before = await self.db.get_balance(ctx.guild.id, member.id)
+        before, _ = await self.db.update(
+            ctx.guild.id, member.id, lambda _: amount, ctx.user.id, reason or "balance set"
+        )
         if amount == before:
             await ctx.respond(
                 f":shrug:  **{member.display_name}'s balance is already {amount}**", ephemeral=True
             )
             return
-        await self.db.adjust(
-            ctx.guild.id, member.id, amount - before, ctx.user.id, reason or "balance set"
-        )
         await ctx.respond(embed=change_embed([(member, before, amount)], reason))
 
     @balance.command(name="log", description="Recent balance changes")
-    @is_banker()
+    @has_feature_role(BANKER)
     async def log(
         self,
         ctx: ApplicationContext,
@@ -328,7 +318,9 @@ class Balance(commands.Cog):
                 line += f" — *{row['reason']}*"
             lines.append(line)
         embed = Embed(
-            title=f"{COIN} Transaction log", description="\n".join(lines), colour=Colour.gold()
+            title=emojize(f"{COIN} Transaction log"),
+            description="\n".join(lines),
+            colour=Colour.gold(),
         )
         await ctx.respond(embed=embed, ephemeral=True)
 
@@ -342,36 +334,7 @@ class Balance(commands.Cog):
         role: Option(Role, "Role allowed to add/remove currency", required=False, default=None),
         clear: Option(bool, "Reset: only staff manage balances", required=False, default=False),
     ):
-        if clear:
-            await self.db.set_banker_role(ctx.guild.id, None)
-            await ctx.respond(
-                ":gear:  **Cleared — only staff can manage balances now**", ephemeral=True
-            )
-            return
-        if role is not None:
-            await self.db.set_banker_role(ctx.guild.id, role.id)
-            await ctx.respond(
-                f":gear:  **Members with {role.mention} can now manage balances**", ephemeral=True
-            )
-            return
-        current = await self.db.get_banker_role(ctx.guild.id)
-        await ctx.respond(
-            f":gear:  **Current banker role: <@&{current}>**"
-            if current
-            else ":gear:  **No banker role set — only staff can manage balances**",
-            ephemeral=True,
-        )
-
-    async def cog_command_error(self, ctx: ApplicationContext, error: Exception):
-        # Specific message for the banker gate; the rest goes to the global handler.
-        if isinstance(error, NotBanker):
-            message = (
-                f":no_entry:  **You need the <@&{error.role_id}> role to manage balances**"
-                if error.role_id
-                else ":no_entry:  **Only staff can manage balances here** — an admin can"
-                " allow a role with `/balance config`"
-            )
-            await ctx.respond(message, ephemeral=True)
+        await configure_feature_role(ctx, self.settings, BANKER, role, clear)
 
 
 def setup(bot: Bot):

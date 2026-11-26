@@ -7,10 +7,12 @@ commands needed. The bot only handles creation, deletion and ownership:
 
     /vc setup [name]  (Manage Server) create or replace the guild's lobby
     /vc claim         take ownership of your current channel if the owner left
-    /vc clean         (Manage Server) delete stale temp channels immediately
+    /vc clean         (Manage Server) run the stale data cleanup immediately
 
-Empty temp channels are deleted as soon as their last member leaves; a daily
-task catches anything missed while the bot was offline.
+Empty temp channels are deleted as soon as their last member leaves. The
+database follows Discord: a deleted lobby or temp channel is forgotten right
+away, and so is a server the bot leaves. A cleanup at startup and then daily
+catches anything missed while the bot was offline.
 """
 
 import logging
@@ -21,6 +23,7 @@ from discord import (
     Bot,
     InteractionContextType,
     Member,
+    Option,
     PermissionOverwrite,
     SlashCommandGroup,
     VoiceChannel,
@@ -29,6 +32,7 @@ from discord import (
 from discord.ext import commands, tasks
 
 from megling.db.voice import VoiceDB
+from megling.utils import emojize
 
 logger = logging.getLogger(__name__)
 
@@ -102,24 +106,64 @@ class Voice(commands.Cog):
             logger.exception("Failed to delete temp channel %s", channel.id)
         await self.db.remove_temp_channel(channel.id)
 
-    # -- Stale channel cleanup (bot restarts, missed events) --------------------
+    # -- Keep the database in sync with Discord -----------------------------------
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        if await self.db.get_lobby(channel.guild.id) == channel.id:
+            await self.db.remove_lobby(channel.guild.id)
+        elif await self.db.get_owner(channel.id) is not None:
+            await self.db.remove_temp_channel(channel.id)
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild):
+        await self.db.forget_guild(guild.id)
+
+    # -- Stale data cleanup (bot restarts, missed events) ------------------------
 
     @tasks.loop(hours=24)
     async def daily_cleanup(self):
-        await self.cleanup_stale_channels()
+        try:  # task loops stop for good on an unhandled exception
+            await self.cleanup_stale_data()
+        except Exception:
+            logger.exception("Daily voice cleanup failed")
 
     @daily_cleanup.before_loop
     async def prepare(self):
         await self.db.init()
         await self.bot.wait_until_ready()
 
-    async def cleanup_stale_channels(self) -> int:
-        """Drop tracked channels that no longer exist or sit empty. Returns count."""
-        removed = 0
-        for channel_id in await self.db.all_temp_channels():
-            channel = self.bot.get_channel(channel_id)
-            if channel is not None and channel.members:
-                continue  # still in use
+    @daily_cleanup.error
+    async def daily_cleanup_error(self, error: BaseException):
+        logger.error("Voice cleanup task stopped", exc_info=error)
+
+    def _resolve(self, guild_id: int, channel_id: int):
+        """(known, channel): `known` is False while the guild is unavailable
+        (Discord outage) — then nothing can be concluded and nothing is removed.
+        A guild the bot is no longer in counts as known, with no channels."""
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return True, None
+        if guild.unavailable:
+            return False, None
+        return True, guild.get_channel(channel_id)
+
+    async def cleanup_stale_data(self) -> tuple[int, int]:
+        """Forget lobbies that were deleted and drop temp channels that no
+        longer exist or sit empty. Returns (lobbies, temp channels) removed."""
+        lobbies = 0
+        for row in await self.db.all_lobbies():
+            known, channel = self._resolve(row["guildID"], row["channelID"])
+            if known and channel is None:
+                await self.db.remove_lobby(row["guildID"])
+                lobbies += 1
+
+        channels = 0
+        for row in await self.db.all_temp_channels():
+            channel_id = row["channelID"]
+            known, channel = self._resolve(row["guildID"], channel_id)
+            if not known or (channel is not None and channel.members):
+                continue  # unavailable guild, or still in use
             if channel is not None:
                 try:
                     await channel.delete(reason="Voice creator: stale channel")
@@ -129,10 +173,11 @@ class Voice(commands.Cog):
                     logger.exception("Failed to delete stale channel %s", channel_id)
                     continue  # retry on next pass
             await self.db.remove_temp_channel(channel_id)
-            removed += 1
-        if removed:
-            logger.info("Cleaned %d stale temp channel(s)", removed)
-        return removed
+            channels += 1
+
+        if lobbies or channels:
+            logger.info("Voice cleanup: %d stale lobby(ies), %d temp channel(s)", lobbies, channels)
+        return lobbies, channels
 
     # -- Commands ----------------------------------------------------------------
 
@@ -144,7 +189,16 @@ class Voice(commands.Cog):
 
     @vc.command(name="setup", description="Create (or replace) the voice creator lobby")
     @commands.has_guild_permissions(manage_guild=True)
-    async def setup(self, ctx: ApplicationContext, name: str = "➕ Create a channel"):
+    async def setup(
+        self,
+        ctx: ApplicationContext,
+        name: Option(
+            str,
+            "Name of the lobby channel",
+            max_length=100,
+            default=emojize(":heavy_plus_sign: Create a channel"),
+        ),
+    ):
         lobby = await ctx.guild.create_voice_channel(name, reason="Voice creator lobby")
 
         # A guild has a single lobby: drop the previous one if it still exists.
@@ -185,19 +239,22 @@ class Voice(commands.Cog):
 
         # Transfer both the database record and the Discord permissions.
         await self.db.set_owner(channel.id, ctx.user.id)
-        old_owner = ctx.guild.get_member(owner_id)
-        if old_owner:
-            await channel.set_permissions(old_owner, overwrite=None)
+        # Raw call: works even when the old owner left the guild or isn't cached.
+        await self.bot.http.delete_channel_permissions(
+            channel.id, owner_id, reason="Voice creator: channel claimed"
+        )
         await channel.set_permissions(ctx.user, overwrite=OWNER_OVERWRITE)
         await ctx.respond(":crown:  **You now own this channel**")
 
-    @vc.command(name="clean", description="Delete stale temporary channels now")
+    @vc.command(name="clean", description="Clean up deleted lobbies and stale temp channels now")
     @commands.has_guild_permissions(manage_guild=True)
     async def clean(self, ctx: ApplicationContext):
         await ctx.defer(ephemeral=True)
-        removed = await self.cleanup_stale_channels()
+        lobbies, channels = await self.cleanup_stale_data()
         await ctx.followup.send(
-            f":wastebasket:  **Removed {removed} stale channel(s)**", ephemeral=True
+            f":wastebasket:  **Removed {channels} stale channel(s)"
+            f" and {lobbies} deleted lobby(ies)**",
+            ephemeral=True,
         )
 
 

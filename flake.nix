@@ -20,7 +20,7 @@
 
     forEachSystem = f: lib.genAttrs systems (system: f pkgsFor.${system});
 
-    # Pinned to 3.12: py-cord 2.6.1 imports the `audioop` module, removed from
+    # Pinned to 3.12: py-cord imports the `audioop` module, removed from
     # the stdlib in Python 3.13.
     pythonFor = pkgs: pkgs.python312;
 
@@ -54,11 +54,20 @@
       # The bot's runtime Python dependencies — the single source of truth.
       pythonDeps = p: [
         pycord
+        p.aiohttp # web panel server (also a py-cord dependency)
         p.aiosqlite
         p.python-dotenv
         p.emoji # :shortcode: -> unicode conversion
       ];
       pythonEnv = py.withPackages pythonDeps;
+      # Same interpreter and dependencies, plus the dev-only test runner.
+      devPythonEnv = py.withPackages (p:
+        pythonDeps p
+        ++ [
+          p.pytest
+          p.pytest-asyncio
+          p.playwright # browser tests of the web panel (tests/test_browser.py)
+        ]);
     in {
       inherit pycord;
 
@@ -81,14 +90,16 @@
         '';
       };
 
-      # Same interpreter as the package, plus the dev-only tooling.
       devShell = pkgs.mkShell {
         venvDir = ".venv";
         packages = [
           pkgs.sqlite
           pkgs.ruff # linter + formatter
-          pythonEnv
+          devPythonEnv
         ];
+        # Headless browsers matching the playwright version above.
+        PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
+        PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS = "true";
       };
     });
 

@@ -1,434 +1,455 @@
 """Persistence for the raid feature (db/raid.db).
 
-Templates are per-user and portable across guilds. When a raid is launched the
-template's info and roles are *snapshotted* into the raid, so editing or
-deleting a template never breaks a live raid. Finished raids are archived to
-RaidLog and removed from the live tables.
+Templates belong to a user and work on every server. Launching a raid
+*snapshots* the template (texts and roles) into the raid, so editing or
+deleting a template never changes a live raid. A raid then moves through
+its status: open (signups) -> pending (start time reached, signups closed)
+-> started (frozen; that's the history). Cancelled raids are deleted.
 
-Tables:
-    RaidTemplates(templateName, url, description, image, ownerID)
-    TemplateRoles(templateName, roleName, roleIcon, maxSlots, ownerID)
-    Raids(raidID, guildID, leaderID, templateName, title, description, url,
-          image, raidTime, messageID, channelID)
-    RaidRoles(raidID, roleName, roleIcon, maxSlots)
-    Signups(signupID, userID, raidID, roleName, signupTime, signupRank)
-    RaidLog(logID, guildID, leaderID, title, raidTime, roster)
+Tables (foreign keys enforced, deletes cascade):
+    Templates(templateID, ownerID, name, description, url, image)
+        name is unique per owner, case-insensitively
+    TemplateRoles(templateID, position, name, icon, slots)
+    Raids(raidID, guildID, channelID, messageID, pingMessageID, leaderID,
+          templateID, title, description, url, image, startsAt, status,
+          createdAt, startedAt)
+    RaidRoles(roleID, raidID, position, name, icon, slots)
+    Signups(raidID, userID, status, roleID, rank, signedAt)
+        status: "role" (roleID set), "unassigned" (quick signup) or "absent"
 
-Times are stored as naive local ISO strings (the bot host's timezone).
+Times are Unix timestamps (seconds, UTC): unambiguous whatever the host's
+timezone, and shown to users as Discord timestamps in their own timezone.
+Order is explicit (`position`, `rank`), never the storage order.
 """
 
-import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 
 import aiosqlite
 
+from megling.db.base import Database
+
 logger = logging.getLogger(__name__)
 
-# Signups with this role name mean "explicitly not coming".
-ABSENT = "absent"
+# Signups.status values
+IN_ROLE = "role"
+UNASSIGNED = "unassigned"  # coming, role to be decided by the leader (quick signup)
+ABSENT = "absent"  # explicitly not coming
+
+# Raids.status values
+OPEN = "open"
+PENDING = "pending"
+STARTED = "started"
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS RaidTemplates (
-    templateName TEXT,
-    url TEXT,
-    description TEXT,
-    image TEXT,
-    ownerID INTEGER,
-    PRIMARY KEY (templateName, ownerID)
+CREATE TABLE IF NOT EXISTS Templates (
+    templateID INTEGER PRIMARY KEY,
+    ownerID INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    description TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    image TEXT NOT NULL DEFAULT '',
+    UNIQUE (ownerID, name)
 );
 CREATE TABLE IF NOT EXISTS TemplateRoles (
-    templateName TEXT,
-    roleName TEXT,
-    roleIcon TEXT,
-    maxSlots INTEGER,
-    ownerID INTEGER,
-    PRIMARY KEY (templateName, ownerID, roleName)
-);
+    templateID INTEGER NOT NULL REFERENCES Templates ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    slots INTEGER NOT NULL CHECK (slots >= 1),
+    PRIMARY KEY (templateID, position)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS Raids (
-    raidID INTEGER PRIMARY KEY AUTOINCREMENT,
+    raidID INTEGER PRIMARY KEY,
     guildID INTEGER NOT NULL,
+    channelID INTEGER NOT NULL,
+    messageID INTEGER UNIQUE,
+    pingMessageID INTEGER,
     leaderID INTEGER NOT NULL,
-    templateName TEXT,
+    templateID INTEGER REFERENCES Templates ON DELETE SET NULL,
     title TEXT NOT NULL,
-    description TEXT,
-    url TEXT,
-    image TEXT,
-    raidTime TEXT NOT NULL,
-    messageID INTEGER,
-    channelID INTEGER,
-    pingMessageID INTEGER
+    description TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    image TEXT NOT NULL DEFAULT '',
+    startsAt INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'pending', 'started')),
+    createdAt INTEGER NOT NULL DEFAULT (unixepoch()),
+    startedAt INTEGER
 );
+CREATE INDEX IF NOT EXISTS RaidsByStatus ON Raids (status, startsAt);
+CREATE INDEX IF NOT EXISTS RaidsByGuild ON Raids (guildID, status, startsAt);
 CREATE TABLE IF NOT EXISTS RaidRoles (
-    raidID INTEGER,
-    roleName TEXT,
-    roleIcon TEXT,
-    maxSlots INTEGER,
-    PRIMARY KEY (raidID, roleName)
+    roleID INTEGER PRIMARY KEY,
+    raidID INTEGER NOT NULL REFERENCES Raids ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    icon TEXT NOT NULL,
+    slots INTEGER NOT NULL CHECK (slots >= 1),
+    UNIQUE (raidID, position),
+    UNIQUE (raidID, roleID)
 );
 CREATE TABLE IF NOT EXISTS Signups (
-    signupID INTEGER PRIMARY KEY AUTOINCREMENT,
+    raidID INTEGER NOT NULL REFERENCES Raids ON DELETE CASCADE,
     userID INTEGER NOT NULL,
-    raidID INTEGER NOT NULL,
-    roleName TEXT,
-    signupTime TEXT DEFAULT CURRENT_TIMESTAMP,
-    signupRank INTEGER,
-    UNIQUE (userID, raidID)
-);
-CREATE TABLE IF NOT EXISTS RaidLog (
-    logID INTEGER PRIMARY KEY AUTOINCREMENT,
-    guildID INTEGER NOT NULL,
-    leaderID INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    raidTime TEXT NOT NULL,
-    roster TEXT
-);
-CREATE TABLE IF NOT EXISTS GuildSettings (
-    guildID INTEGER PRIMARY KEY,
-    leaderRoleID INTEGER
-);
+    status TEXT NOT NULL CHECK (status IN ('role', 'unassigned', 'absent')),
+    roleID INTEGER,
+    rank INTEGER NOT NULL,
+    signedAt INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (raidID, userID),
+    UNIQUE (raidID, rank),
+    -- the role must belong to the same raid
+    FOREIGN KEY (raidID, roleID) REFERENCES RaidRoles (raidID, roleID) ON DELETE CASCADE,
+    CHECK ((status = 'role') = (roleID IS NOT NULL))
+) WITHOUT ROWID;
 """
 
+# Tables of the first schema (name-keyed, local-time strings, RaidLog blobs).
+_LEGACY_TABLES = ["RaidTemplates", "TemplateRoles", "Raids", "RaidRoles", "Signups", "RaidLog"]
 
-class RaidDB:
+
+class RaidDB(Database):
+    SCHEMA = _SCHEMA
+
     def __init__(self, db_path: str = "db/raid.db"):
-        self.db_path = db_path
+        super().__init__(db_path)
+        self._legacy_templates: list[tuple] = []
 
-    def _connect(self):
-        return aiosqlite.connect(self.db_path)
+    # -- Upgrade from the first schema -------------------------------------------------
 
-    async def init(self) -> None:
-        """Create the database and schema, migrating old live-raid tables if needed."""
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        async with self._connect() as db:
-            # Pre-redesign Raids rows lack the snapshot columns and can't be
-            # upgraded meaningfully; drop the (short-lived) live tables.
-            cursor = await db.execute("PRAGMA table_info(Raids)")
-            columns = [row[1] for row in await cursor.fetchall()]
-            if columns and "guildID" not in columns:
-                logger.warning("Old raid schema detected: dropping live raid tables")
-                await db.execute("DROP TABLE Raids")
-                await db.execute("DROP TABLE IF EXISTS Signups")
-            await db.executescript(_SCHEMA)
-            # Columns added after the redesign (CREATE IF NOT EXISTS won't add them).
-            cursor = await db.execute("PRAGMA table_info(Raids)")
-            columns = [row[1] for row in await cursor.fetchall()]
-            if "pingMessageID" not in columns:
-                await db.execute("ALTER TABLE Raids ADD COLUMN pingMessageID INTEGER")
-            await db.commit()
-        logger.debug("raid.db schema ready")
+    async def prepare(self, db: aiosqlite.Connection) -> None:
+        """Back up and drop the first schema, keeping only its templates."""
+        cursor = await db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'RaidTemplates'"
+        )
+        if await cursor.fetchone() is None:
+            return
+        backup = Path(f"{self.db_path}.{datetime.now():%Y%m%d-%H%M%S}.bak")
+        await db.commit()
+        await db.execute("VACUUM INTO ?", (str(backup),))
+        logger.warning("Upgrading %s to the new raid schema (backup: %s)", self.db_path, backup)
 
-    # -- Per-guild settings --------------------------------------------------------
-
-    async def set_leader_role(self, guild_id: int, role_id: int | None) -> None:
-        """Set (or clear, with None) the role allowed to organize raids."""
-        async with self._connect() as db:
-            await db.execute(
-                "INSERT OR REPLACE INTO GuildSettings (guildID, leaderRoleID) VALUES (?, ?)",
-                (guild_id, role_id),
-            )
-            await db.commit()
-        logger.info("Leader role of guild %s set to %s", guild_id, role_id)
-
-    async def get_leader_role(self, guild_id: int) -> int | None:
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT leaderRoleID FROM GuildSettings WHERE guildID = ?", (guild_id,)
-            )
-            row = await cursor.fetchone()
-            return row[0] if row else None
-
-    # -- Templates ---------------------------------------------------------------
-
-    async def create_template(
-        self,
-        template_name: str,
-        owner_id: int,
-        description: str | None = None,
-        url: str | None = None,
-        image: str | None = None,
-    ) -> None:
-        async with self._connect() as db:
-            await db.execute(
-                "INSERT OR REPLACE INTO RaidTemplates"
-                " (templateName, url, description, image, ownerID) VALUES (?, ?, ?, ?, ?)",
-                (template_name, url, description, image, owner_id),
-            )
-            await db.commit()
-        logger.info("Template %r saved by user %s", template_name, owner_id)
-
-    async def get_template(self, template_name: str, owner_id: int) -> aiosqlite.Row | None:
-        async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT * FROM RaidTemplates WHERE templateName = ? AND ownerID = ?",
-                (template_name, owner_id),
-            )
-            return await cursor.fetchone()
-
-    async def get_template_names(self, owner_id: int) -> list[str]:
-        """All template names of a user (for slash command autocomplete)."""
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT templateName FROM RaidTemplates WHERE ownerID = ? ORDER BY templateName",
-                (owner_id,),
-            )
-            return [row[0] for row in await cursor.fetchall()]
-
-    async def remove_template(self, template_name: str, owner_id: int) -> bool:
-        async with self._connect() as db:
-            await db.execute(
-                "DELETE FROM TemplateRoles WHERE templateName = ? AND ownerID = ?",
-                (template_name, owner_id),
-            )
-            cursor = await db.execute(
-                "DELETE FROM RaidTemplates WHERE templateName = ? AND ownerID = ?",
-                (template_name, owner_id),
-            )
-            await db.commit()
-        if cursor.rowcount == 0:
-            return False
-        logger.info("Template %r removed by user %s", template_name, owner_id)
-        return True
-
-    async def get_template_roles(self, template_name: str, owner_id: int) -> list[aiosqlite.Row]:
-        async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
+        cursor = await db.execute(
+            "SELECT templateName, ownerID, description, url, image FROM RaidTemplates"
+        )
+        for template in await cursor.fetchall():
+            roles = await db.execute(
                 "SELECT roleName, roleIcon, maxSlots FROM TemplateRoles"
-                " WHERE templateName = ? AND ownerID = ?",
-                (template_name, owner_id),
+                " WHERE templateName = ? AND ownerID = ? ORDER BY rowid",
+                (template[0], template[1]),
+            )
+            self._legacy_templates.append((tuple(template), list(await roles.fetchall())))
+        cursor = await db.execute("SELECT COUNT(*) FROM Raids")
+        live = (await cursor.fetchone())[0]
+        if live:
+            logger.warning("Dropping %d live raid(s) of the old schema", live)
+        for table in _LEGACY_TABLES:
+            await db.execute(f"DROP TABLE IF EXISTS {table}")
+        await db.commit()
+
+    async def migrate(self, db: aiosqlite.Connection) -> None:
+        for (name, owner, description, url, image), roles in self._legacy_templates:
+            cursor = await db.execute(
+                "INSERT OR IGNORE INTO Templates (ownerID, name, description, url, image)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (owner, name, description or "", url or "", image or ""),
+            )
+            if not cursor.rowcount:
+                logger.warning("Template %r of user %s skipped (duplicate name)", name, owner)
+                continue
+            await db.executemany(
+                "INSERT INTO TemplateRoles (templateID, position, name, icon, slots)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [(cursor.lastrowid, pos, *role) for pos, role in enumerate(roles)],
+            )
+            logger.info("Template %r of user %s imported (%d roles)", name, owner, len(roles))
+        self._legacy_templates.clear()
+
+    # -- Templates ---------------------------------------------------------------------
+
+    async def list_templates(self, owner_id: int) -> list[aiosqlite.Row]:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM Templates WHERE ownerID = ? ORDER BY name", (owner_id,)
             )
             return list(await cursor.fetchall())
 
-    async def add_template_role(
-        self, template_name: str, owner_id: int, role_name: str, role_icon: str, max_slots: int
-    ) -> None:
-        async with self._connect() as db:
-            await db.execute(
-                "INSERT OR REPLACE INTO TemplateRoles"
-                " (templateName, roleName, roleIcon, maxSlots, ownerID) VALUES (?, ?, ?, ?, ?)",
-                (template_name, role_name, role_icon, max_slots, owner_id),
-            )
-            await db.commit()
-        logger.info("Role %r added to template %r by user %s", role_name, template_name, owner_id)
-
-    async def remove_template_role(self, template_name: str, owner_id: int, role_name: str) -> bool:
+    async def get_template(self, owner_id: int, template_id: int) -> aiosqlite.Row | None:
         async with self._connect() as db:
             cursor = await db.execute(
-                "DELETE FROM TemplateRoles WHERE templateName = ? AND roleName = ? AND ownerID = ?",
-                (template_name, role_name, owner_id),
+                "SELECT * FROM Templates WHERE ownerID = ? AND templateID = ?",
+                (owner_id, template_id),
+            )
+            return await cursor.fetchone()
+
+    async def find_template(self, owner_id: int, name: str) -> aiosqlite.Row | None:
+        """By name, case-insensitively (slash command autocomplete)."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM Templates WHERE ownerID = ? AND name = ?", (owner_id, name)
+            )
+            return await cursor.fetchone()
+
+    async def get_template_roles(self, template_id: int) -> list[aiosqlite.Row]:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT position, name, icon, slots FROM TemplateRoles"
+                " WHERE templateID = ? ORDER BY position",
+                (template_id,),
+            )
+            return list(await cursor.fetchall())
+
+    async def save_template(
+        self,
+        owner_id: int,
+        name: str,
+        description: str,
+        url: str,
+        image: str,
+        roles: list[tuple[str, str, int]],
+        template_id: int | None = None,
+    ) -> int | None:
+        """Create a template, or replace template `template_id` (renaming it if
+        `name` changed), with its (name, icon, slots) roles in order.
+
+        Returns the template id, or None when `name` is taken by another of the
+        owner's templates (or `template_id` isn't one of theirs).
+        """
+        try:
+            async with self._transaction() as db:
+                if template_id is None:
+                    cursor = await db.execute(
+                        "INSERT INTO Templates (ownerID, name, description, url, image)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (owner_id, name, description, url, image),
+                    )
+                    template_id = cursor.lastrowid
+                else:
+                    cursor = await db.execute(
+                        "UPDATE Templates SET name = ?, description = ?, url = ?, image = ?"
+                        " WHERE templateID = ? AND ownerID = ?",
+                        (name, description, url, image, template_id, owner_id),
+                    )
+                    if not cursor.rowcount:
+                        return None
+                    await db.execute(
+                        "DELETE FROM TemplateRoles WHERE templateID = ?", (template_id,)
+                    )
+                await db.executemany(
+                    "INSERT INTO TemplateRoles (templateID, position, name, icon, slots)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    [(template_id, pos, *role) for pos, role in enumerate(roles)],
+                )
+        except aiosqlite.IntegrityError as error:
+            if "UNIQUE" not in str(error):  # only a name clash is an expected outcome
+                raise
+            return None
+        logger.info(
+            "Template %s %r saved by user %s (%d roles)", template_id, name, owner_id, len(roles)
+        )
+        return template_id
+
+    async def delete_template(self, owner_id: int, template_id: int) -> bool:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "DELETE FROM Templates WHERE ownerID = ? AND templateID = ?",
+                (owner_id, template_id),
             )
             await db.commit()
+        if cursor.rowcount:
+            logger.info("Template %s removed by user %s", template_id, owner_id)
         return cursor.rowcount > 0
 
-    # -- Live raids ----------------------------------------------------------------
+    # -- Live raids --------------------------------------------------------------------
 
     async def create_raid(
         self,
         guild_id: int,
+        channel_id: int,
         leader_id: int,
         title: str,
-        raid_time: datetime,
-        template: aiosqlite.Row,
-        roles: list[aiosqlite.Row],
-        message_id: int,
-        channel_id: int,
+        starts_at: int,
+        template_id: int,
     ) -> int:
-        """Insert a raid with a full snapshot of its template. Returns the raid id."""
-        async with self._connect() as db:
+        """Snapshot a template into a new open raid. Returns the raid id.
+
+        The signup message is posted afterwards (it renders from this row);
+        attach it with set_message().
+        """
+        async with self._transaction() as db:
             cursor = await db.execute(
-                "INSERT INTO Raids (guildID, leaderID, templateName, title, description,"
-                " url, image, raidTime, messageID, channelID) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (
-                    guild_id,
-                    leader_id,
-                    template["templateName"],
-                    title,
-                    template["description"],
-                    template["url"],
-                    template["image"],
-                    raid_time.isoformat(sep=" "),
-                    message_id,
-                    channel_id,
-                ),
+                "INSERT INTO Raids (guildID, channelID, leaderID, templateID, title,"
+                " description, url, image, startsAt)"
+                " SELECT ?, ?, ?, templateID, ?, description, url, image, ?"
+                " FROM Templates WHERE templateID = ?",
+                (guild_id, channel_id, leader_id, title, starts_at, template_id),
             )
-            raid_id = cursor.lastrowid or 0  # lastrowid is always set after INSERT
-            await db.executemany(
-                "INSERT INTO RaidRoles (raidID, roleName, roleIcon, maxSlots) VALUES (?,?,?,?)",
-                [(raid_id, r["roleName"], r["roleIcon"], r["maxSlots"]) for r in roles],
+            if not cursor.rowcount:
+                raise LookupError(f"Template {template_id} does not exist")
+            raid_id = cursor.lastrowid
+            await db.execute(
+                "INSERT INTO RaidRoles (raidID, position, name, icon, slots)"
+                " SELECT ?, position, name, icon, slots FROM TemplateRoles"
+                " WHERE templateID = ? ORDER BY position",
+                (raid_id, template_id),
             )
-            await db.commit()
         logger.info(
             "Raid %s (%r) launched by user %s in guild %s", raid_id, title, leader_id, guild_id
         )
         return raid_id
 
+    async def set_message(self, raid_id: int, message_id: int) -> None:
+        """Attach the posted signup message to its raid."""
+        await self._update(raid_id, messageID=message_id)
+
     async def get_raid(self, raid_id: int) -> aiosqlite.Row | None:
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             cursor = await db.execute("SELECT * FROM Raids WHERE raidID = ?", (raid_id,))
             return await cursor.fetchone()
 
     async def get_raid_by_message(self, message_id: int) -> aiosqlite.Row | None:
-        """Resolve a raid from its signup message (used by the persistent view)."""
+        """The live raid of a signup message (used by the persistent view)."""
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("SELECT * FROM Raids WHERE messageID = ?", (message_id,))
-            return await cursor.fetchone()
-
-    async def get_raid_by_ping_message(self, message_id: int) -> aiosqlite.Row | None:
-        """Resolve a raid from its start-ping message (used by the Start button)."""
-        async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute("SELECT * FROM Raids WHERE pingMessageID = ?", (message_id,))
-            return await cursor.fetchone()
-
-    async def set_ping_message(self, raid_id: int, message_id: int | None) -> None:
-        """Remember (or forget, with None) the start-ping message of a raid."""
-        async with self._connect() as db:
-            await db.execute(
-                "UPDATE Raids SET pingMessageID = ? WHERE raidID = ?", (message_id, raid_id)
+            cursor = await db.execute(
+                "SELECT * FROM Raids WHERE messageID = ? AND status != 'started'", (message_id,)
             )
-            await db.commit()
+            return await cursor.fetchone()
+
+    async def get_guild_raids(self, guild_id: int, leader_id: int | None = None) -> list:
+        """Live raids of a guild, soonest first; only one leader's with `leader_id`."""
+        query = "SELECT * FROM Raids WHERE guildID = ? AND status != 'started'"
+        params: tuple = (guild_id,)
+        if leader_id is not None:
+            query += " AND leaderID = ?"
+            params += (leader_id,)
+        async with self._connect() as db:
+            cursor = await db.execute(query + " ORDER BY startsAt", params)
+            return list(await cursor.fetchall())
 
     async def get_raid_roles(self, raid_id: int) -> list[aiosqlite.Row]:
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             cursor = await db.execute(
-                "SELECT roleName, roleIcon, maxSlots FROM RaidRoles WHERE raidID = ?", (raid_id,)
-            )
-            return list(await cursor.fetchall())
-
-    async def update_raid(
-        self, raid_id: int, *, title: str | None = None, raid_time: datetime | None = None
-    ) -> None:
-        async with self._connect() as db:
-            if title is not None:
-                await db.execute("UPDATE Raids SET title = ? WHERE raidID = ?", (title, raid_id))
-            if raid_time is not None:
-                await db.execute(
-                    "UPDATE Raids SET raidTime = ? WHERE raidID = ?",
-                    (raid_time.isoformat(sep=" "), raid_id),
-                )
-            await db.commit()
-        logger.info("Raid %s updated (title=%r, time=%s)", raid_id, title, raid_time)
-
-    # -- Signups ---------------------------------------------------------------------
-
-    async def upsert_signup(self, raid_id: int, user_id: int, role_name: str) -> None:
-        """Sign a user up, or switch their role if already signed up."""
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT 1 FROM Signups WHERE raidID = ? AND userID = ?", (raid_id, user_id)
-            )
-            if await cursor.fetchone():
-                await db.execute(
-                    "UPDATE Signups SET roleName = ? WHERE raidID = ? AND userID = ?",
-                    (role_name, raid_id, user_id),
-                )
-                logger.info("User %s switched to %r in raid %s", user_id, role_name, raid_id)
-            else:
-                cursor = await db.execute(
-                    "SELECT COALESCE(MAX(signupRank), 0) + 1 FROM Signups WHERE raidID = ?",
-                    (raid_id,),
-                )
-                row = await cursor.fetchone()
-                rank = row[0] if row else 1
-                await db.execute(
-                    "INSERT INTO Signups (userID, raidID, roleName, signupRank)"
-                    " VALUES (?, ?, ?, ?)",
-                    (user_id, raid_id, role_name, rank),
-                )
-                logger.info("User %s signed up as %r to raid %s", user_id, role_name, raid_id)
-            await db.commit()
-
-    async def remove_signup(self, raid_id: int, user_id: int) -> bool:
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "DELETE FROM Signups WHERE raidID = ? AND userID = ?", (raid_id, user_id)
-            )
-            await db.commit()
-        if cursor.rowcount:
-            logger.info("User %s withdrew from raid %s", user_id, raid_id)
-        return cursor.rowcount > 0
-
-    async def get_signups(self, raid_id: int) -> list[aiosqlite.Row]:
-        async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT userID, roleName, signupRank FROM Signups"
-                " WHERE raidID = ? ORDER BY signupRank",
+                "SELECT roleID, position, name, icon, slots FROM RaidRoles"
+                " WHERE raidID = ? ORDER BY position",
                 (raid_id,),
             )
             return list(await cursor.fetchall())
 
-    async def count_role_signups(self, raid_id: int, role_name: str) -> int:
-        async with self._connect() as db:
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM Signups WHERE raidID = ? AND roleName = ?",
-                (raid_id, role_name),
-            )
-            row = await cursor.fetchone()
-            return row[0] if row else 0
-
-    # -- End of life: archive & history ---------------------------------------------
-
-    async def due_raids(self) -> list[aiosqlite.Row]:
-        """Raids whose start time has passed."""
-        async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                "SELECT * FROM Raids WHERE raidTime < ?", (datetime.now().isoformat(sep=" "),)
-            )
-            return list(await cursor.fetchall())
-
-    async def archive_raid(self, raid_id: int) -> None:
-        """Move a finished raid into RaidLog and drop it from the live tables."""
-        raid = await self.get_raid(raid_id)
-        if raid is None:
-            return
-        signups = await self.get_signups(raid_id)
-        roster: dict[str, list[int]] = {}
-        for signup in signups:
-            roster.setdefault(signup["roleName"], []).append(signup["userID"])
-
+    async def _update(self, raid_id: int, **columns) -> None:
+        """Set columns of a raid (names are code constants, never user input)."""
+        assignments = ", ".join(f"{column} = ?" for column in columns)
         async with self._connect() as db:
             await db.execute(
-                "INSERT INTO RaidLog (guildID, leaderID, title, raidTime, roster)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (
-                    raid["guildID"],
-                    raid["leaderID"],
-                    raid["title"],
-                    raid["raidTime"],
-                    json.dumps(roster),
-                ),
+                f"UPDATE Raids SET {assignments} WHERE raidID = ?", (*columns.values(), raid_id)
             )
-            await self._delete_raid(db, raid_id)
             await db.commit()
-        logger.info("Raid %s (%r) archived", raid_id, raid["title"])
+
+    async def update_raid(
+        self, raid_id: int, *, title: str | None = None, starts_at: int | None = None
+    ) -> None:
+        columns = {"title": title, "startsAt": starts_at}
+        changes = {column: value for column, value in columns.items() if value is not None}
+        if changes:
+            await self._update(raid_id, **changes)
+            logger.info("Raid %s updated: %s", raid_id, changes)
+
+    async def mark_pending(self, raid_id: int, ping_message_id: int | None) -> None:
+        """Start time reached: signups closed, participants pinged."""
+        await self._update(raid_id, status=PENDING, pingMessageID=ping_message_id)
+
+    async def reopen(self, raid_id: int) -> None:
+        """Postponed after the start ping: signups open again."""
+        await self._update(raid_id, status=OPEN, pingMessageID=None)
+
+    async def mark_started(self, raid_id: int) -> None:
+        """Frozen for good: the raid is now part of the history."""
+        await self._update(raid_id, status=STARTED, startedAt=int(time.time()))
+        logger.info("Raid %s started", raid_id)
 
     async def delete_raid(self, raid_id: int) -> None:
-        """Drop a raid without archiving it (cancellation)."""
+        """Cancellation: the raid, its roles and signups are gone."""
         async with self._connect() as db:
-            await self._delete_raid(db, raid_id)
+            await db.execute("DELETE FROM Raids WHERE raidID = ?", (raid_id,))
             await db.commit()
         logger.info("Raid %s cancelled", raid_id)
 
-    @staticmethod
-    async def _delete_raid(db: aiosqlite.Connection, raid_id: int) -> None:
-        await db.execute("DELETE FROM Signups WHERE raidID = ?", (raid_id,))
-        await db.execute("DELETE FROM RaidRoles WHERE raidID = ?", (raid_id,))
-        await db.execute("DELETE FROM Raids WHERE raidID = ?", (raid_id,))
-
-    async def get_history(self, guild_id: int, limit: int = 10) -> list[aiosqlite.Row]:
-        """Most recent archived raids of a guild."""
+    async def due_raids(self, now: int | None = None) -> list[aiosqlite.Row]:
+        """Open raids whose start time has passed (signups to close)."""
         async with self._connect() as db:
-            db.row_factory = aiosqlite.Row
             cursor = await db.execute(
-                "SELECT * FROM RaidLog WHERE guildID = ? ORDER BY raidTime DESC LIMIT ?",
+                "SELECT * FROM Raids WHERE status = 'open' AND startsAt <= ?",
+                (now or int(time.time()),),
+            )
+            return list(await cursor.fetchall())
+
+    async def stale_raids(self, before: int) -> list[aiosqlite.Row]:
+        """Pending raids that started before `before` and were never started."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM Raids WHERE status = 'pending' AND startsAt < ?", (before,)
+            )
+            return list(await cursor.fetchall())
+
+    # -- Signups -----------------------------------------------------------------------
+
+    async def signup(
+        self, raid_id: int, user_id: int, status: str, role_id: int | None = None
+    ) -> bool:
+        """Sign a user up, or move them (to a role, unassigned or absent).
+
+        A role's capacity is enforced inside the transaction, so simultaneous
+        clicks can't overfill it. Returns False when the role is full or isn't
+        one of this raid's roles. The signup rank is kept when moving.
+        """
+        role_id = role_id if status == IN_ROLE else None
+        async with self._transaction() as db:
+            cursor = await db.execute(
+                "SELECT status, roleID FROM Signups WHERE raidID = ? AND userID = ?",
+                (raid_id, user_id),
+            )
+            current = await cursor.fetchone()
+            if current is not None and (current["status"], current["roleID"]) == (status, role_id):
+                return True
+            if role_id is not None:
+                cursor = await db.execute(
+                    "SELECT slots, (SELECT COUNT(*) FROM Signups s WHERE s.roleID = r.roleID)"
+                    " FROM RaidRoles r WHERE r.roleID = ? AND r.raidID = ?",
+                    (role_id, raid_id),
+                )
+                role = await cursor.fetchone()
+                if role is None or role[1] >= role[0]:
+                    return False
+            if current is not None:
+                await db.execute(
+                    "UPDATE Signups SET status = ?, roleID = ? WHERE raidID = ? AND userID = ?",
+                    (status, role_id, raid_id, user_id),
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO Signups (raidID, userID, status, roleID, rank)"
+                    " SELECT ?, ?, ?, ?, COALESCE(MAX(rank), 0) + 1 FROM Signups WHERE raidID = ?",
+                    (raid_id, user_id, status, role_id, raid_id),
+                )
+        logger.info("User %s -> %s %s in raid %s", user_id, status, role_id or "", raid_id)
+        return True
+
+    async def get_signups(self, raid_id: int) -> list[aiosqlite.Row]:
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT userID, status, roleID, rank FROM Signups WHERE raidID = ? ORDER BY rank",
+                (raid_id,),
+            )
+            return list(await cursor.fetchall())
+
+    # -- History -----------------------------------------------------------------------
+
+    async def get_history(self, guild_id: int, limit: int = 50) -> list[aiosqlite.Row]:
+        """Started raids of a guild, most recent first."""
+        async with self._connect() as db:
+            cursor = await db.execute(
+                "SELECT * FROM Raids WHERE guildID = ? AND status = 'started'"
+                " ORDER BY startsAt DESC LIMIT ?",
                 (guild_id, limit),
             )
             return list(await cursor.fetchall())

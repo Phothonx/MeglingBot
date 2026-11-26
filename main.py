@@ -1,20 +1,36 @@
-"""MeglingBot entry point: logging, bot construction, global error handling."""
+"""MeglingBot entry point: logging, bot construction, startup."""
 
 import logging
 from os import getenv
 
 import discord
-from discord import ApplicationContext
-from discord.ext import commands
 from dotenv import load_dotenv
 
+from megling.db.settings import SettingsDB
+from megling.events import register_events
 from megling.extloader import load_extensions
 from megling.logsetup import setup_logging
 
 setup_logging()
 logger = logging.getLogger("megling.main")
 
-bot = discord.Bot(intents=discord.Intents.all())
+# Least privilege: only the gateway events the features use. `members` is a
+# privileged intent (enable it in the developer portal): it keeps the member
+# cache filled for display names and permission overwrites. `emojis_and_stickers`
+# keeps server emojis current for the raid panel's emoji picker.
+INTENTS = discord.Intents(guilds=True, members=True, voice_states=True, emojis_and_stickers=True)
+
+# Nothing the bot posts may ping @everyone/@here or a role, whatever text a
+# user managed to put in it (raid titles, role menus...). Users still get
+# pinged where intended (raid start, balance transfers).
+ALLOWED_MENTIONS = discord.AllowedMentions(
+    everyone=False, roles=False, users=True, replied_user=False
+)
+
+# cache_app_emojis: the bot's own emojis (uploaded in the developer portal),
+# usable on every server like Nitro emojis, are offered in the emoji picker.
+bot = discord.Bot(intents=INTENTS, allowed_mentions=ALLOWED_MENTIONS, cache_app_emojis=True)
+register_events(bot)
 
 _extensions_loaded = False
 
@@ -27,6 +43,7 @@ async def on_connect():
     global _extensions_loaded
     if not _extensions_loaded:
         _extensions_loaded = True
+        await SettingsDB().init()  # shared by several cogs; migrates legacy settings
         load_extensions(bot)
         await bot.sync_commands()
         logger.info("Slash commands synced")
@@ -43,23 +60,6 @@ async def on_ready():
         len(bot.guilds),
     )
     logger.info("Logged in as %s — ready", bot.user)
-
-
-@bot.event
-async def on_application_command_error(ctx: ApplicationContext, error: Exception):
-    """Last-resort handler: answer the user and log anything unexpected."""
-    # Failed permission/owner checks are expected; refuse quietly.
-    if isinstance(error, commands.CheckFailure | discord.CheckFailure):
-        if not ctx.interaction.response.is_done():
-            await ctx.respond(
-                ":interrobang:  **You are not allowed to use this command**", ephemeral=True
-            )
-        return
-
-    command = ctx.command.qualified_name if ctx.command else "?"
-    logger.error("Unhandled error in /%s", command, exc_info=error)
-    if not ctx.interaction.response.is_done():
-        await ctx.respond(":interrobang:  **Unexpected error!**", ephemeral=True)
 
 
 BANNER = r"""

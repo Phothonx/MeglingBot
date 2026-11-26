@@ -26,7 +26,9 @@ class Admin(commands.Cog):
 
     @slash_command(name="ping", description="Check the bot's latency")
     async def ping(self, ctx: ApplicationContext):
-        await ctx.respond(f"**:inbox_tray:  Pong! {round(self.bot.latency * 1000)} ms**")
+        await ctx.respond(
+            f"**:inbox_tray:  Pong! {round(self.bot.latency * 1000)} ms**", ephemeral=True
+        )
 
     admin = SlashCommandGroup(
         "admin",
